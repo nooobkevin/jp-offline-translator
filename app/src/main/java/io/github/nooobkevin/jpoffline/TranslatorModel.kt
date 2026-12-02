@@ -1,0 +1,250 @@
+package io.github.nooobkevin.jpoffline
+
+import android.app.Application
+import android.content.ContentResolver
+import android.net.Uri
+import android.os.Build
+import android.provider.OpenableColumns
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.File
+import java.util.Locale
+import java.util.concurrent.Executors
+
+private const val MODEL_NAME = "Hy-MT3-1.8B-Q4_K_M.gguf"
+private const val BENCHMARK_TEXT = "すみません、駅はどこですか？"
+
+enum class Screen(val label: String) { Text("Text"), Image("Image"), Benchmark("Benchmark") }
+
+data class TranslatorState(
+    val screen: Screen = Screen.Text,
+    val model: String? = null,
+    val busy: Boolean = false,
+    val status: String = "",
+    val progress: Float? = null,
+    val source: String = "",
+    val ocrText: String = "",
+    val output: String = "",
+    val imageOutput: String = "",
+    val benchmark: String = "",
+    val textTarget: Language = Language.Japanese,
+    val imageTarget: Language = Language.English,
+    val threads: Int = 4,
+)
+
+class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
+    private val mutable = MutableStateFlow(TranslatorState())
+    val state = mutable.asStateFlow()
+    private val executor = Executors.newSingleThreadExecutor()
+    private val worker = executor.asCoroutineDispatcher()
+    private val engine = NativeEngine()
+    private var deferredImage: Uri? = null
+
+    init { refresh() }
+
+    private fun update(change: (TranslatorState) -> TranslatorState) = mutable.update(change)
+
+    fun select(screen: Screen) = update { it.copy(screen = screen) }
+    fun source(text: String) = update { it.copy(source = text) }
+    fun ocrText(text: String) = update { it.copy(ocrText = text) }
+    fun target(language: Language, image: Boolean) = update {
+        if (image) it.copy(imageTarget = language) else it.copy(textTarget = language)
+    }
+    fun threads(count: Int) = update { it.copy(threads = count.coerceIn(1, 8)) }
+    fun error(message: String) = update { it.copy(status = message) }
+
+    private fun modelFile(): File? =
+        File(app.filesDir, MODEL_NAME).takeIf(File::isFile)
+            ?: app.getExternalFilesDir(null)?.resolve(MODEL_NAME)?.takeIf(File::isFile)
+
+    fun refresh() = run("Checking for GGUF…") {
+        val file = modelFile()
+        update { it.copy(model = file?.name, status = "") }
+    }
+
+    fun importModel(uri: Uri) = run("Importing GGUF…") {
+        val resolver = app.contentResolver
+        val size = resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use {
+            if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null
+        } ?: 0L
+        val pending = File(app.filesDir, "$MODEL_NAME.partial")
+        try {
+            val stream = checkNotNull(resolver.openInputStream(uri)) { "Could not open the selected file." }
+            DataInputStream(stream.buffered()).use { input ->
+                val magic = ByteArray(4)
+                input.readFully(magic)
+                check(magic.decodeToString() == "GGUF") {
+                    "Choose a Hy-MT3 GGUF file."
+                }
+                pending.outputStream().buffered().use { output ->
+                    output.write(magic)
+                    val buffer = ByteArray(1024 * 1024)
+                    var copied = 4L
+                    while (true) {
+                        checkCancelled()
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        output.write(buffer, 0, read)
+                        copied += read
+                        update {
+                            it.copy(
+                                status = "Importing GGUF… ${copied / (1024 * 1024)} MiB",
+                                progress = if (size > 0) (copied.toFloat() / size).coerceIn(0f, 1f) else null,
+                            )
+                        }
+                    }
+                    check(size <= 0 || copied == size) { "The imported file is incomplete." }
+                }
+            }
+            checkCancelled()
+            check(pending.renameTo(File(app.filesDir, MODEL_NAME))) { "Could not save GGUF." }
+            engine.close()
+            update { it.copy(model = MODEL_NAME, status = "Model imported.") }
+        } finally {
+            pending.delete()
+        }
+    }
+
+    fun recognize(uri: Uri) {
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT) {
+            error("Select a local image using an Android content provider.")
+            return
+        }
+        select(Screen.Image)
+        if (mutable.value.busy) {
+            deferredImage = uri
+            return
+        }
+        run("Recognizing Japanese text…") {
+            val recognizer = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
+            try {
+                val result = recognizer.process(InputImage.fromFilePath(app, uri)).await()
+                checkCancelled()
+                val text = joinOcrBlocks(result.textBlocks.map {
+                    val box = it.boundingBox
+                    OcrBlock(it.text, box?.left ?: 0, box?.top ?: 0, box?.bottom ?: 0)
+                })
+                update {
+                    it.copy(
+                        ocrText = text,
+                        imageOutput = "",
+                        status = if (text.isEmpty()) "No Japanese text found." else "OCR ready. Edit the text or tap Translate.",
+                    )
+                }
+            } finally {
+                recognizer.close()
+            }
+        }
+    }
+
+    fun translate(image: Boolean) {
+        val input = mutable.value
+        run("Loading model…") {
+            val request = if (image) TranslationRequest(input.ocrText, input.imageTarget)
+            else textRequest(input.source, input.textTarget)
+            val chunks = translationChunks(request.text)
+            check(chunks.isNotEmpty()) { "Enter text to translate." }
+            fun display(text: String) = update {
+                if (image) it.copy(imageOutput = text) else it.copy(output = text)
+            }
+            display("")
+            load()
+            val finished = mutableListOf<String>()
+            var limited = false
+            for ((index, chunk) in chunks.withIndex()) {
+                checkCancelled()
+                update { it.copy(status = "Translating ${index + 1} of ${chunks.size}…") }
+                val streamed = ByteArrayOutputStream()
+                val stats = engine.translate(request.prompt(chunk), input.threads) { bytes ->
+                    streamed.write(bytes)
+                    display((finished + streamed.toString(Charsets.UTF_8.name()).trimEnd('\uFFFD')).joinToString("\n\n"))
+                }
+                limited = limited || stats[3] != 0.0
+                finished.add(streamed.toString(Charsets.UTF_8.name()).trim())
+                display(finished.joinToString("\n\n"))
+            }
+            update { it.copy(status = if (limited) "Output limit reached; some text may be missing." else "Done.") }
+        }
+    }
+
+    fun benchmark() {
+        val threads = mutable.value.threads
+        run("Reloading model for benchmark…") {
+            update { it.copy(benchmark = "") }
+            load(reload = true)
+            update { it.copy(status = "Running Japanese → English benchmark…") }
+            val output = ByteArrayOutputStream()
+            val stats = engine.translate(TranslationRequest(BENCHMARK_TEXT, Language.English).prompt(BENCHMARK_TEXT), threads) {
+                output.write(it)
+            }
+            val arm = Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a"
+            val backend = if (arm) "CPU / KleidiAI (armv8.6-A, i8mm/dotprod)" else "CPU (x86_64)"
+            val result = buildString {
+                appendLine("Device: ${Build.MODEL}")
+                appendLine("Backend: $backend")
+                if (!arm) appendLine("x86_64 functional-only; not representative of the vivo phone.")
+                appendLine("Threads: $threads")
+                appendLine(String.format(Locale.US, "Model load: %.1f ms", stats[0]))
+                appendLine(String.format(Locale.US, "Prefill: %.2f tokens/s", stats[1]))
+                appendLine(String.format(Locale.US, "Decode: %.2f tokens/s", stats[2]))
+                append("Translation: ${output.toString(Charsets.UTF_8.name()).trim()}")
+            }
+            update { it.copy(benchmark = result, status = "Benchmark complete.") }
+        }
+    }
+
+    private fun load(reload: Boolean = false) {
+        val file = checkNotNull(modelFile()) { "No GGUF found. Import the model or use adb push." }
+        engine.load(file.absolutePath, reload)
+    }
+
+    private fun checkCancelled() {
+        if (engine.isCancelled()) throw CancellationException("Cancelled.")
+    }
+
+    fun cancel() {
+        engine.cancel(true)
+        update { it.copy(status = "Cancelling…") }
+    }
+
+    private fun run(message: String, action: suspend () -> Unit) {
+        if (mutable.value.busy) return
+        engine.cancel(false)
+        update { it.copy(busy = true, status = message, progress = null) }
+        viewModelScope.launch {
+            try {
+                withContext(worker) { action() }
+            } catch (failure: Exception) {
+                error(if (engine.isCancelled()) "Cancelled." else failure.localizedMessage ?: "Operation failed.")
+            } finally {
+                update { it.copy(busy = false, progress = null) }
+                deferredImage?.let {
+                    deferredImage = null
+                    recognize(it)
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        deferredImage = null
+        engine.cancel(true)
+        executor.execute {
+            engine.close()
+            worker.close()
+        }
+    }
+}

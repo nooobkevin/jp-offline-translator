@@ -1,3 +1,49 @@
 # JP Offline Translator
 
-Personal offline Japanese translation for Android.
+A personal offline Japanese translator for the vivo X200 Pro mini (Dimensity 9400, Android 15). Pick an image, take a photo using the system camera, or share an image from another app. Edit the Japanese text recognized by bundled ML Kit, then translate it with Tencent Hy-MT3 into English, Traditional Chinese, or Simplified Chinese.
+
+The **Text** screen also translates into Japanese. A request like `How do I say 'where is the station' politely in Japanese?` extracts the phrase and uses Tencent's polite-style translation prompt. This is a translator, not a general chatbot. Other inputs are treated as literal text to translate into the selected language.
+
+## Build and install
+
+Install JDK 21, the Android SDK and command-line tools, Android platform 35, build-tools 35.0.0, NDK 28.2.13676358, and CMake 3.31.6. Set `JAVA_HOME` and `ANDROID_HOME`.
+
+```sh
+git clone --recurse-submodules https://github.com/nooobkevin/jp-offline-translator.git
+cd jp-offline-translator
+git switch feat/offline-translator-baseline
+git submodule update --init --recursive
+sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358" "cmake;3.31.6"
+./gradlew testDebugUnitTest :app:checkDebugOfflineManifest assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+The debug APK targets API 35 and runs on API 29 or newer. The ARM build is specifically for ARMv8.6-A with dot product and i8mm, not older ARM phones. The x86_64 build is for emulator functional checks; **its token rates are not representative of the vivo phone**. The first build needs network access for dependencies. The installed app does not have the `INTERNET` permission. The build rejects declarations in app source and merged manifests; a removal directive strips the permission contributed by ML Kit's transport dependency.
+
+## Load the model
+
+Download the official [Hy-MT3-1.8B-Q4_K_M.gguf](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF), about 1.35 GB, onto your computer or phone. The model is [separately licensed under Apache-2.0](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/blob/main/LICENSE.txt), is not in the APK, and is not redistributed here. A larger Q8_0 version exists but is not the default.
+
+- **File picker:** Open the app and tap **Import GGUF**. The file is copied into app-private storage with progress; allow room for both copies. To replace it, use **Benchmark → Replace GGUF**.
+- **ADB:** Launch the app once, then push the file to its external files directory. In the app tap **Check again**, or relaunch it. Use this exact basename; an imported private copy takes precedence over the external copy.
+
+```sh
+adb shell mkdir -p /sdcard/Android/data/io.github.nooobkevin.jpoffline/files
+adb push Hy-MT3-1.8B-Q4_K_M.gguf /sdcard/Android/data/io.github.nooobkevin.jpoffline/files/Hy-MT3-1.8B-Q4_K_M.gguf
+```
+
+## Inference and benchmark
+
+- Uses the English Default Translation and Style prompts from the [Tencent model card](https://huggingface.co/tencent/Hy-MT3-1.8B) and [GGUF README](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF), with a single user message and no system prompt. Temperature 0.7, top-p 0.6, top-k 20, repeat penalty 1.05.
+- A background worker streams output and supports cancellation during loading and decoding. It keeps the model loaded and creates a fresh 2,048-token context per paragraph or chunk. Long paragraphs split at sentence or word boundaries when possible, and the app warns when generation reaches its output limit.
+- **Benchmark** reloads the model and reports load time (which may benefit from the OS file cache), prefill and decode throughput, device, backend, and thread count. **Copy results** copies these values and the translated sentence. The default is four threads because higher counts can hurt performance on MT6991 ([llama.cpp #21763](https://github.com/ggml-org/llama.cpp/issues/21763)).
+- CPU only. The ARM build uses a single fixed ARMv8.6-A KleidiAI configuration, with SVE and SVE2 disabled ([llama.cpp #29884](https://github.com/ggml-org/llama.cpp/issues/29884)). No Vulkan or OpenCL.
+- OCR ordering assumes horizontal text; edit the recognized blocks before translating if the layout or reading order is wrong. Image previews and OCR boxes are not included. Phrase extraction handles simple English requests, not arbitrary instructions or conversation.
+
+## NPU status
+
+NPU is not pursued. The accompanying orchestration feasibility report (`evidence-feasibility/REPORT.md`, *Feasibility Report: Running `tencent/Hy-MT3-1.8B` on MediaTek Dimensity 9400 NPU vs `llama.cpp`*) identifies custom model export and MediaTek toolchain barriers. This app uses the report's CPU/KleidiAI recommendation; it does not claim vivo performance measurements.
+
+## Upstream and licensing
+
+App code is MIT. See [NOTICE.md](NOTICE.md) for the llama.cpp pin, Android example attribution, and third-party dependencies.
