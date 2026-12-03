@@ -139,10 +139,12 @@ class ImageBatchTest {
     fun exactReceiptTermsAndBrandsUseCanonicalTranslations() {
         val source = listOf("お預り", "お釣り", "小計", "合計", "税込", "内税", "ココカラファイン",
             "キャンメイク", "ビオレ", "肌ラボ", "ハダラボ", "ロート")
-        val expected = listOf("实收", "找零", "小计", "合计", "含税", "内含税", "可开乐芙",
+        val expected = listOf("实收", "找零", "小计", "合计", "含税", "内含税", "可开嘉来",
             "CANMAKE", "碧柔", "肌研", "肌研", "乐敦")
         assertEquals(expected, source.map { exactGlossaryTranslation(it, Language.SimplifiedChinese, true) })
         assertEquals(null, exactGlossaryTranslation("お預り", Language.SimplifiedChinese, false))
+        assertEquals("Cocokara Fine", exactGlossaryTranslation("ココカラファイン", Language.English, true))
+        assertEquals("可開嘉來", exactGlossaryTranslation("ココカラファイン", Language.TraditionalChinese, true))
     }
 
     @Test

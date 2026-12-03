@@ -213,23 +213,34 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                             )
                         }
                     }
-                    Text("Changes apply at the next translation or benchmark.")
+                    Text("CPU settings apply on the next CPU run. Reload releases the model, not Android’s file cache.")
                     Text("Fixed Japanese → English prompt", style = MaterialTheme.typography.titleMedium)
                     Text("The model stays loaded unless Android reclaims memory. Benchmarks report the most recent model load.")
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            enabled = !state.busy && state.threads > 1,
-                            onClick = { translator.threads(state.threads - 1) },
-                        ) { Text("−") }
-                        Text("Threads: ${state.threads}", Modifier.padding(top = 12.dp))
-                        OutlinedButton(
-                            enabled = !state.busy && state.threads < 8,
-                            onClick = { translator.threads(state.threads + 1) },
-                        ) { Text("+") }
+                    val cpu = state.cpuTuning
+                    ThreadControl("Decode", state.threads, !state.busy, translator::threads)
+                    ThreadControl("Prefill", cpu.batchThreads, !state.busy) { threads ->
+                        translator.tuneCpu { it.copy(batchThreads = threads) }
                     }
-                    Text("Default: 4. More threads may slow down the vivo phone.")
-                    Button(onClick = translator::benchmark, enabled = state.model != null && !state.busy) {
-                        Text("Run benchmark")
+                    Text("CPU microbatch")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(128, 256, 512).forEach { size ->
+                            FilterChip(cpu.microbatch == size, { translator.tuneCpu { it.copy(microbatch = size) } },
+                                label = { Text("$size") }, enabled = !state.busy)
+                        }
+                    }
+                    FilterChip(cpu.residentPool, { translator.tuneCpu { it.copy(residentPool = !it.residentPool) } },
+                        label = { Text("Keep CPU workers") }, enabled = !state.busy)
+                    FilterChip(cpu.bigCores, { translator.tuneCpu { it.copy(bigCores = !it.bigCores) } },
+                        label = { Text("Prefer 4 big cores when available") }, enabled = !state.busy)
+                    FilterChip(cpu.flashAuto, { translator.tuneCpu { it.copy(flashAuto = !it.flashAuto) } },
+                        label = { Text("Flash Attention: ${if (cpu.flashAuto) "Auto" else "Off"}") }, enabled = !state.busy)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { translator.benchmark() }, enabled = state.model != null && !state.busy) {
+                            Text("Run benchmark")
+                        }
+                        OutlinedButton(onClick = { translator.benchmark(reload = true) }, enabled = state.model != null && !state.busy) {
+                            Text("Reload & run")
+                        }
                     }
                     if (state.benchmark.isNotEmpty()) {
                         SelectionContainer { Text(state.benchmark) }
@@ -257,6 +268,15 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ThreadControl(label: String, threads: Int, enabled: Boolean, change: (Int) -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = { change(threads - 1) }, enabled = enabled && threads > 1) { Text("−") }
+        Text("$label threads: $threads", Modifier.padding(top = 12.dp))
+        OutlinedButton(onClick = { change(threads + 1) }, enabled = enabled && threads < 8) { Text("+") }
     }
 }
 

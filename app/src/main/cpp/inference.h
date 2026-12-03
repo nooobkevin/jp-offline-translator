@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "cpu-tuning.h"
 
 #include <algorithm>
 #include <atomic>
@@ -8,14 +9,25 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 class Inference {
     using Clock = std::chrono::steady_clock;
     using Context = std::unique_ptr<llama_context, decltype(&llama_free)>;
+    using Pool = std::unique_ptr<ggml_threadpool, decltype(&ggml_threadpool_free)>;
     static constexpr int context_size = 2048;
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model{nullptr, llama_model_free};
+    Pool pool{nullptr, ggml_threadpool_free};
     Context context{nullptr, llama_free};
+    std::string pool_affinity;
+    std::string cpu_report;
+    int pool_threads = 0;
+    unsigned microbatch = 0;
+    int requested_microbatch = 0;
+    bool requested_flash_auto = true;
+    int flash_used = -1;
+    bool gpu = false;
     std::string cached_prefix;
     std::vector<llama_token> prefix_tokens;
     bool prefix_ready = false;
@@ -41,18 +53,27 @@ class Inference {
         if (cancelled.load()) throw std::runtime_error("Cancelled.");
     }
 
-    Context make_context(int threads) {
+    Context make_context(int threads, int batch_threads, int ubatch, bool enable_auto) {
         auto params = llama_context_default_params();
         params.n_ctx = context_size;
         params.n_batch = context_size;
-        params.n_ubatch = 256;
-        params.n_threads = params.n_threads_batch = threads;
+        params.n_ubatch = ubatch;
+        params.n_threads = threads;
+        params.n_threads_batch = batch_threads;
+        params.flash_attn_type = enable_auto ? LLAMA_FLASH_ATTN_TYPE_AUTO : LLAMA_FLASH_ATTN_TYPE_DISABLED;
         params.abort_callback = [](void *instance) { return static_cast<Inference *>(instance)->cancelled.load(); };
         params.abort_callback_data = this;
+        const auto start = Clock::now();
+        flash_attention_observed = -1;
         Context context(llama_init_from_model(model.get(), params), llama_free);
         if (!context) throw std::runtime_error("Could not allocate the translation context.");
+        context_ms = elapsed(start);
+        flash_used = enable_auto ? flash_attention_observed : 0;
+        microbatch = llama_n_ubatch(context.get());
         return context;
     }
+
+    double context_ms = 0;
 
 public:
     enum class Sampling { Automatic, Greedy, Card };
@@ -67,15 +88,19 @@ public:
         double prefill_ms;
         double decode_ms;
         size_t reused_tokens;
+        double context_ms;
     };
 
     void cancel() { cancelled.store(true); }
     void reset_cancel() { cancelled.store(false); }
+    const std::string &cpu_settings() const { return cpu_report; }
 
     double load(const std::string &new_path, bool reload, ggml_backend_dev_t device = nullptr, int threads = 4) {
         check_cancelled();
         if (model && path == new_path && !reload) return load_ms;
         context.reset();
+        pool.reset();
+        context_ms = 0;
         cached_prefix.clear();
         prefix_tokens.clear();
         prefix_ready = false;
@@ -94,7 +119,8 @@ public:
         try {
             check_cancelled();
             if (!model) throw std::runtime_error("Could not load GGUF. Check the file and available memory.");
-            if (device) context = make_context(threads);
+            gpu = device != nullptr;
+            if (gpu) context = make_context(threads, threads, 256, true);
             check_cancelled();
         } catch (...) {
             context.reset();
@@ -108,7 +134,8 @@ public:
     template <typename Sink>
     Stats translate(const std::string &prompt, int threads, Sink emit,
                     int max_output = 1024, const std::string &shared_prefix = {},
-                    Sampling sampling = Sampling::Automatic, uint32_t seed = LLAMA_DEFAULT_SEED) {
+                    Sampling sampling = Sampling::Automatic, uint32_t seed = LLAMA_DEFAULT_SEED,
+                    CpuTuning tuning = {}) {
         check_cancelled();
         if (!model) throw std::runtime_error("No model is loaded.");
         const auto *vocab = llama_model_get_vocab(model.get());
@@ -133,8 +160,44 @@ public:
         if (capacity < 64) throw std::runtime_error("Translation prompt is too long.");
         const int budget = std::min(std::clamp(max_output, 1, 1024), capacity);
 
-        if (!context) context = make_context(threads);
-        llama_set_n_threads(context.get(), threads, threads);
+        if (gpu) tuning = {threads, 256, false, false, true};
+        const auto batch_threads = tuning.batch_threads == 0 ? threads : std::clamp(tuning.batch_threads, 1, 8);
+        const auto worker_count = std::max(threads, batch_threads);
+        const auto ubatch = std::clamp(tuning.microbatch, 128, 512);
+        const CpuAffinity affinity(tuning.big_cores, worker_count);
+        const bool replace_pool = pool && (!tuning.resident_pool || pool_threads != worker_count || affinity.applied != pool_affinity);
+        const bool rebuild = !context || replace_pool ||
+            (!gpu && (requested_flash_auto != tuning.flash_auto || requested_microbatch != ubatch));
+        if (rebuild) {
+            context.reset();
+            if (replace_pool) pool.reset();
+            prefix_ready = false;
+            try {
+                context = make_context(threads, batch_threads, ubatch, tuning.flash_auto);
+            } catch (const std::runtime_error &) {
+                check_cancelled();
+                if (gpu || (!tuning.flash_auto && ubatch == 256)) throw;
+                context = make_context(threads, batch_threads, 256, false);
+            }
+            requested_flash_auto = tuning.flash_auto;
+            requested_microbatch = ubatch;
+        }
+        if (tuning.resident_pool && !pool) {
+            auto params = ggml_threadpool_params_default(worker_count);
+            params.poll = 0;
+            pool_affinity = affinity.applied;
+            pool.reset(ggml_threadpool_new(&params));
+            pool_threads = worker_count;
+        }
+        if (pool) llama_attach_threadpool(context.get(), pool.get(), nullptr);
+        llama_set_n_threads(context.get(), threads, batch_threads);
+        cpu_report = "decode_threads=" + std::to_string(threads) +
+            " prefill_threads=" + std::to_string(batch_threads) +
+            " ubatch=" + std::to_string(microbatch) +
+            " pool=" + (pool ? "resident" : "default") +
+            " affinity=" + (affinity.applied.empty() ? "system" : affinity.applied) +
+            " flash=" + (flash_used < 0 ? "unreported" : flash_used ? "on" : "off") +
+            " mmap=requested kv=f16";
         const auto memory = llama_get_memory(context.get());
         const auto reuse = prefix_ready && !shared_prefix.empty() &&
             llama_memory_seq_rm(memory, 0, prefix_tokens.size(), -1) ? prefix_tokens.size() : 0;
@@ -197,8 +260,9 @@ public:
         }
         prefix_ready = true;
         const auto prefilled = input.size() - reuse;
+        const auto setup_ms = std::exchange(context_ms, 0.0);
         return {load_ms, prefilled && prefill_ms > 0 ? prefilled * 1000.0 / prefill_ms : 0.0,
                 decoded && decode_ms > 0 ? decoded * 1000.0 / decode_ms : 0.0, decoded == budget,
-                prefilled, decoded, prefill_ms, decode_ms, reuse};
+                prefilled, decoded, prefill_ms, decode_ms, reuse, setup_ms};
     }
 };

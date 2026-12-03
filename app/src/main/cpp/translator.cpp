@@ -41,6 +41,10 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_create(JNIEnv *env, jobject) {
                 throw std::runtime_error("Could not configure inference backends.");
             }
             llama_log_set([](ggml_log_level level, const char *text, void *) {
+                observe_cpu_context(text);
+                if (level == GGML_LOG_LEVEL_INFO && std::strncmp(text, "kleidiai: ", 10) == 0) {
+                    __android_log_write(ANDROID_LOG_INFO, tag, text);
+                }
                 if (level >= GGML_LOG_LEVEL_WARN && level != GGML_LOG_LEVEL_CONT) {
                     __android_log_write(ANDROID_LOG_WARN, tag, text);
                 }
@@ -87,10 +91,17 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_load(JNIEnv *env, jobject, jlon
     }
 }
 
+extern "C" JNIEXPORT jstring JNICALL
+Java_io_github_nooobkevin_jpoffline_NativeEngine_nativeSettings(JNIEnv *env, jobject, jlong handle) {
+    return env->NewStringUTF(engine(handle)->cpu_settings().c_str());
+}
+
 extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_io_github_nooobkevin_jpoffline_NativeEngine_translate(JNIEnv *env, jobject, jlong handle,
                                                           jbyteArray prompt, jint threads, jint cap,
-                                                          jbyteArray prefix, jobject sink) {
+                                                          jbyteArray prefix, jint batch_threads, jint microbatch,
+                                                          jboolean resident_pool, jboolean big_cores,
+                                                          jboolean flash_auto, jobject sink) {
     try {
         const auto method = env->GetMethodID(env->GetObjectClass(sink), "onBytes", "([B)V");
         if (!method) return nullptr;
@@ -101,11 +112,12 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_translate(JNIEnv *env, jobject,
             env->CallVoidMethod(sink, method, array);
             env->DeleteLocalRef(array);
             if (env->ExceptionCheck()) throw std::runtime_error("Could not stream token.");
-        }, cap, bytes(env, prefix));
+        }, cap, bytes(env, prefix), Inference::Sampling::Automatic, LLAMA_DEFAULT_SEED,
+            {batch_threads, microbatch, resident_pool != 0, big_cores != 0, flash_auto != 0});
         const jdouble values[] = {stats.load_ms, stats.prefill_per_second, stats.decode_per_second,
                                   stats.hit_limit ? 1.0 : 0.0,
                                   static_cast<double>(stats.prefill_tokens), static_cast<double>(stats.decode_tokens),
-                                  stats.prefill_ms, stats.decode_ms, static_cast<double>(stats.reused_tokens)};
+                                  stats.prefill_ms, stats.decode_ms, static_cast<double>(stats.reused_tokens), stats.context_ms};
         const auto count = sizeof(values) / sizeof(*values);
         auto result = env->NewDoubleArray(count);
         if (result) env->SetDoubleArrayRegion(result, 0, count, values);

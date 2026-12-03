@@ -53,6 +53,7 @@ internal data class TranslatorState(
     val textTarget: Language = preferredLanguage(null),
     val imageTarget: Language = preferredLanguage(null),
     val threads: Int = 4,
+    val cpuTuning: CpuTuning = CpuTuning(),
 ) {
     val hasLineText get() = image?.text == ocrText && ocrText.isNotBlank()
 }
@@ -87,7 +88,9 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             else it.copy(imageTarget = language, imageOutput = "", imageTranslations = emptyMap())
         }
     }
-    fun threads(count: Int) = update { it.copy(threads = count.coerceIn(1, 8)) }
+    fun threads(count: Int) = update { if (it.busy) it else it.copy(threads = count.coerceIn(1, 8)) }
+    internal fun tuneCpu(change: (CpuTuning) -> CpuTuning) =
+        update { if (it.busy) it else it.copy(cpuTuning = change(it.cpuTuning)) }
     internal fun preferBackend(preference: BackendPreference) {
         if (mutable.value.busy) return
         preferences.edit().putBoolean(PREFER_GPU, preference == BackendPreference.GPU).apply()
@@ -200,7 +203,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         val input = mutable.value
         run("Loading model…") {
             if (image && input.hasLineText) {
-                translateLines(checkNotNull(input.image).lines, input.imageTarget, input.threads, viewport)
+                translateLines(checkNotNull(input.image).lines, input.imageTarget, input.threads, input.cpuTuning, viewport)
                 return@run
             }
             val request = if (image) TranslationRequest(input.ocrText, input.imageTarget)
@@ -218,7 +221,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                 checkCancelled()
                 update { it.copy(status = "Translating ${index + 1} of ${chunks.size}…") }
                 val streamed = ByteArrayOutputStream()
-                val stats = engine.translate(request.prompt(chunk), input.threads) { bytes ->
+                val stats = engine.translate(request.prompt(chunk), input.threads, tuning = input.cpuTuning) { bytes ->
                     streamed.write(bytes)
                     display((finished + streamed.toString(Charsets.UTF_8.name()).trimEnd('\uFFFD')).joinToString("\n\n"))
                 }
@@ -230,7 +233,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun translateLines(lines: List<OcrLine>, target: Language, threads: Int, viewport: ImageRect?) {
+    private fun translateLines(lines: List<OcrLine>, target: Language, threads: Int, tuning: CpuTuning, viewport: ImageRect?) {
         val start = SystemClock.elapsedRealtime()
         val plan = imageBatchPlan(lines, viewport)
         val total = plan.originals.size
@@ -242,6 +245,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         var reusedTokens = 0
         var prefillMs = 0.0
         var decodeMs = 0.0
+        var contextMs = 0.0
         update { it.copy(imageOutput = "", imageTranslations = emptyMap(), progress = 0f) }
         var ready = false
         val result = runImageBatches(
@@ -252,7 +256,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                     load()
                     ready = true
                 }
-                val stats = engine.translate(prompt.body, threads, prompt.cap, prompt.prefix) { sink(it) }
+                val stats = engine.translate(prompt.body, threads, prompt.cap, prompt.prefix, tuning) { sink(it) }
                 checkCancelled()
                 loadMs = stats.loadMs
                 prefillTokens += stats.prefillTokens
@@ -260,6 +264,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                 reusedTokens += stats.reusedTokens
                 prefillMs += stats.prefillMs
                 decodeMs += stats.decodeMs
+                contextMs += stats.contextMs
                 stats.hitLimit
             },
             publish = { index, text ->
@@ -279,7 +284,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         Log.i("JPTranslator", "Image: wall_ms=$elapsed lines=$total loads=$loads load_ms=${if (loads == 0) 0.0 else loadMs}" +
             " prefill_tokens=$prefillTokens prefill_ms=$prefillMs decode_tokens=$decodeTokens decode_ms=$decodeMs" +
             " reused_tokens=$reusedTokens fallback_batches=${result.fallbackBatches} retries=${result.fallbackRequests}" +
-            " kept_original_chunks=${result.keptOriginal}")
+            " kept_original_chunks=${result.keptOriginal} context_ms=$contextMs ${if (ready) engine.settingsUsed else ""}")
         val duration = String.format(Locale.US, "%.2f s", elapsed / 1000.0)
         update {
             val warning = if (result.keptOriginal > 0) " Some unverified text was kept in Japanese."
@@ -288,24 +293,36 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun benchmark() {
-        val threads = mutable.value.threads
+    fun benchmark(reload: Boolean = false) {
+        val input = mutable.value
         run("Preparing model for benchmark…") {
             update { it.copy(benchmark = "") }
             val before = engine.completedLoads
+            if (reload) engine.close()
             val backend = load().format(arm64)
             update { it.copy(status = "Running Japanese → English benchmark…") }
             val output = ByteArrayOutputStream()
-            val stats = engine.translate(TranslationRequest(BENCHMARK_TEXT, Language.English).prompt(BENCHMARK_TEXT), threads) {
+            val stats = engine.translate(TranslationRequest(BENCHMARK_TEXT, Language.English).prompt(BENCHMARK_TEXT),
+                input.threads, tuning = input.cpuTuning) {
                 output.write(it)
             }
+            val settingsUsed = engine.settingsUsed
+            Log.i("JPTranslator", "Benchmark: backend=$backend $settingsUsed load_ms=${stats.loadMs}" +
+                " reloaded=${engine.completedLoads != before} context_ms=${stats.contextMs}" +
+                " prefill_tokens=${stats.prefillTokens} prefill_ms=${stats.prefillMs}" +
+                " decode_tokens=${stats.decodeTokens} decode_ms=${stats.decodeMs}")
             val result = buildString {
                 appendLine("Device: ${Build.MODEL}")
                 appendLine("Backend: $backend")
                 if (!arm64) appendLine("x86_64 functional-only; not representative of the vivo phone.")
-                appendLine("Threads: $threads")
+                val cpu = input.cpuTuning
+                appendLine("Requested CPU: ${input.threads} decode / ${cpu.batchThreads} prefill threads; " +
+                    "microbatch ${cpu.microbatch}; ${if (cpu.residentPool) "resident" else "default"} pool; " +
+                    "${if (cpu.bigCores) "big cores" else "system affinity"}; Flash ${if (cpu.flashAuto) "Auto" else "Off"}")
+                appendLine("Used: $settingsUsed")
                 val loadLabel = if (engine.completedLoads == before) "Last model load (already resident)" else "Model load"
                 appendLine(String.format(Locale.US, "$loadLabel: %.1f ms", stats.loadMs))
+                appendLine(String.format(Locale.US, "Context setup: %.1f ms", stats.contextMs))
                 appendLine(String.format(Locale.US, "Prefill: %.2f tokens/s", stats.prefillRate))
                 appendLine(String.format(Locale.US, "Decode: %.2f tokens/s", stats.decodeRate))
                 append("Translation: ${output.toString(Charsets.UTF_8.name()).trim()}")

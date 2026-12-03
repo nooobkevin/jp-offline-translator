@@ -40,8 +40,9 @@ adb push Hy-MT3-1.8B-Q4_K_M.gguf /sdcard/Android/data/io.github.nooobkevin.jpoff
 
 - Plain text uses the Chinese Default Translation and Style templates for Traditional and Simplified Chinese, and the English templates for other targets, from the [Tencent model card](https://huggingface.co/tencent/Hy-MT3-1.8B) and [GGUF README](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF). Plain text samples at temperature 0.7, top-p 0.6, top-k 20. The image overlay uses greedy decoding with language-specific instructions to make the output format more repeatable. Both use a repeat penalty of 1.05.
 - A background worker streams output and supports cancellation during loading and decoding. The model and its 2,048-token context stay resident between operations until Android requests a memory trim, the backend changes, or the GGUF is replaced. A memory trim waits for an active operation to finish before releasing native state. Long text splits at sentence or word boundaries when possible.
-- **Benchmark** reports the most recent load time, whether the model was already resident, prefill and decode throughput, device, backend, and thread count. **Copy results** copies these values and the translated sentence. The default is four threads because higher counts can hurt performance on MT6991 ([llama.cpp #21763](https://github.com/ggml-org/llama.cpp/issues/21763)).
-- CPU is the default on every device. Vulkan is experimental and opt-in. The ARM CPU path retains its fixed ARMv8.6-A KleidiAI configuration with SVE and SVE2 disabled ([llama.cpp #29884](https://github.com/ggml-org/llama.cpp/issues/29884)).
+- **Benchmark** reports model load and context setup separately, prefill and decode throughput, backend, and the settings actually used. **Reload & run** releases the resident model and context first, but does not clear Android's filesystem cache. **Copy results** includes timing and the translated sentence.
+- CPU settings start at four decode and four prefill threads, a 256-token microbatch, Flash Attention Auto and system scheduling. The resident worker pool sleeps while idle; turn it off to compare with the default llama.cpp scheduling path. The optional big-core setting uses the four highest-capacity CPUs only when Android exposes a clear top-four boundary and grants affinity. Higher thread counts can hurt performance on MT6991 ([llama.cpp #21763](https://github.com/ggml-org/llama.cpp/issues/21763)). GPU runs ignore CPU-only tuning.
+- CPU is the default on every device. Vulkan is experimental and opt-in. The ARM GGML baseline compiles for ARMv8.6-A with SVE/SVE2 disabled ([llama.cpp #29884](https://github.com/ggml-org/llama.cpp/issues/29884)); separately built KleidiAI kernels are selected at runtime.
 - Phrase extraction handles simple English requests, not arbitrary instructions or conversation.
 
 ### Compare CPU and Vulkan on the vivo
@@ -52,7 +53,7 @@ Android disables cooperative matrices before Vulkan initializes (`GGML_VK_DISABL
 
 On the vivo X200 Pro mini (`V2419A`, Dimensity 9400, Immortalis-G925), run **Benchmark** with four threads first on **CPU**, then on **GPU**. Verify that the second result actually says **GPU / Vulkan**, and use **Copy results** to capture both runs. Compare model load time, prefill, and decode; the load metric excludes the GPU context check, and repeated loads can benefit from the file cache.
 
-Kevin's December 3, 2026 Vulkan-build benchmark on this phone: **GPU** 1,168.4 ms load, 66.67 prefill tokens/s, 139.55 decode tokens/s; **CPU** 6,933.2 ms load, 124.03 prefill tokens/s, 21.89 decode tokens/s. This benchmark uses a short sentence; it is not an end-to-end image measurement.
+Kevin's December 3, 2026 Vulkan-build benchmark on this phone: **GPU** 1,168.4 ms load, 66.67 prefill tokens/s, 139.55 decode tokens/s; **CPU** 6,933.2 ms load, 124.03 prefill tokens/s, 21.89 decode tokens/s. This short sentence does not represent image translation: GPU made the phone less responsive and did not give a meaningful end-to-end speedup in subsequent use.
 
 ## Image overlay
 
@@ -77,6 +78,8 @@ GGUF_PATH=/path/to/Hy-MT3-1.8B-Q4_K_M.gguf bash tools/host-smoke/run.sh
 The smoke test compiles the app's `TranslationText.kt` directly and uses its native `Inference` implementation at four threads. It checks four sample translations, including that Japanese → Traditional Chinese produces Han with no kana. Outputs can vary with sampling; host tok/s are not vivo measurements. Set `HOST_SMOKE_BUILD_DIR` to reuse a native build directory across runs. If the GGUF path is unset or missing, the script skips before building anything. Android CI runs unit tests and the offline manifest check without downloading a model.
 
 The optional private image regression requires local Tesseract with `jpn` and `eng` models. Set `JP_FIXTURES_DIR` to a directory **outside** this repo, set `GGUF_PATH`, and run `./tools/host-smoke/run-regression.sh`. It skips when `JP_FIXTURES_DIR` is unset. Raw OCR stays in the sibling orchestration workspace's `evidence-overnight` directory, and the report contains only anonymized IDs and aggregate metrics. Host OCR is not Android ML Kit.
+
+The regression accepts `JP_CPU_THREADS`, `JP_CPU_BATCH_THREADS`, `JP_CPU_MICROBATCH`, `JP_CPU_RESIDENT_POOL`, and `JP_CPU_FLASH_AUTO` to reproduce the Benchmark settings on the host. It cannot measure Android affinity or Arm kernels.
 
 ## NPU status
 

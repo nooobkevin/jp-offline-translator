@@ -16,6 +16,15 @@ internal data class InferenceStats(
     val prefillMs: Double,
     val decodeMs: Double,
     val reusedTokens: Int,
+    val contextMs: Double,
+)
+
+internal data class CpuTuning(
+    val batchThreads: Int = 4,
+    val microbatch: Int = 256,
+    val residentPool: Boolean = true,
+    val bigCores: Boolean = false,
+    val flashAuto: Boolean = true,
 )
 
 internal object ResidentInference {
@@ -57,6 +66,7 @@ internal class NativeEngine {
     val actualBackend get() = backend.actual
     var completedLoads = 0
         private set
+    val settingsUsed get() = if (handle == 0L) "" else nativeSettings(handle)
 
     private fun start(): Long {
         if (handle == 0L) {
@@ -92,12 +102,14 @@ internal class NativeEngine {
         threads: Int,
         cap: Int = 1024,
         prefix: String = "",
+        tuning: CpuTuning,
         sink: TokenSink,
     ): InferenceStats {
-        val stats = translate(start(), prompt.encodeToByteArray(), threads, cap, prefix.encodeToByteArray(), sink)
+        val stats = translate(start(), prompt.encodeToByteArray(), threads, cap, prefix.encodeToByteArray(),
+            tuning.batchThreads, tuning.microbatch, tuning.residentPool, tuning.bigCores, tuning.flashAuto, sink)
         return InferenceStats(
             stats[0], stats[1], stats[2], stats[3] != 0.0, stats[4].toInt(), stats[5].toInt(),
-            stats[6], stats[7], stats[8].toInt(),
+            stats[6], stats[7], stats[8].toInt(), stats[9],
         )
     }
 
@@ -116,6 +128,7 @@ internal class NativeEngine {
     private external fun create(): Long
     private external fun destroy(handle: Long)
     private external fun setCancelled(handle: Long, cancelled: Boolean)
+    private external fun nativeSettings(handle: Long): String
     private external fun load(handle: Long, path: ByteArray, gpu: Boolean, threads: Int): ByteArray
     private external fun translate(
         handle: Long,
@@ -123,6 +136,11 @@ internal class NativeEngine {
         threads: Int,
         cap: Int,
         prefix: ByteArray,
+        batchThreads: Int,
+        microbatch: Int,
+        residentPool: Boolean,
+        bigCores: Boolean,
+        flashAuto: Boolean,
         sink: TokenSink,
     ): DoubleArray
 }

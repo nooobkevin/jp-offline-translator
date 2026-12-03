@@ -27,7 +27,7 @@ private val receiptTerms = listOf(
     ReceiptTerm("内税", "Included tax", "内含税", "內含稅", true),
     ReceiptTerm("値引き", "Discount", "折扣", "折扣", true),
     ReceiptTerm("領収書", "Receipt", "收据", "收據", true),
-    ReceiptTerm("ココカラファイン", "Cocokara Fine", "可开乐芙", "可開樂芙"),
+    ReceiptTerm("ココカラファイン", "Cocokara Fine", "可开嘉来", "可開嘉來"),
     ReceiptTerm("キャンメイク", "CANMAKE", "CANMAKE", "CANMAKE"),
     ReceiptTerm("ビオレ", "Bioré", "碧柔", "碧柔"),
     ReceiptTerm("肌ラボ", "Hada Labo", "肌研", "肌研"),
