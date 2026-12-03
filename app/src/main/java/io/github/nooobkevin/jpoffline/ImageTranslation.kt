@@ -43,7 +43,7 @@ internal data class ImageLineJob(
 private val nonLinguisticLine = Regex("[\\p{N}\\p{P}\\p{IsWhite_Space}]+")
 private val digits = Regex("[0-9]+(?:,[0-9]{3})*")
 
-private fun numberGroups(text: String): List<String> =
+internal fun numberGroups(text: String): List<String> =
     digits.findAll(Normalizer.normalize(text, Normalizer.Form.NFKC))
         .map { it.value.replace(",", "").trimStart('0') }.sorted().toList()
 

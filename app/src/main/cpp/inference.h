@@ -15,6 +15,10 @@ class Inference {
     using Context = std::unique_ptr<llama_context, decltype(&llama_free)>;
     static constexpr int context_size = 2048;
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model{nullptr, llama_model_free};
+    Context context{nullptr, llama_free};
+    std::string cached_prefix;
+    std::vector<llama_token> prefix_tokens;
+    bool prefix_ready = false;
     std::string path;
     double load_ms = 0;
     std::atomic<bool> cancelled{false};
@@ -56,6 +60,11 @@ public:
         double prefill_per_second;
         double decode_per_second;
         bool hit_limit;
+        size_t prefill_tokens;
+        int decode_tokens;
+        double prefill_ms;
+        double decode_ms;
+        size_t reused_tokens;
     };
 
     void cancel() { cancelled.store(true); }
@@ -64,6 +73,10 @@ public:
     double load(const std::string &new_path, bool reload, ggml_backend_dev_t device = nullptr, int threads = 4) {
         check_cancelled();
         if (model && path == new_path && !reload) return load_ms;
+        context.reset();
+        cached_prefix.clear();
+        prefix_tokens.clear();
+        prefix_ready = false;
         model.reset();
         const auto start = Clock::now();
         auto params = llama_model_default_params();
@@ -79,9 +92,10 @@ public:
         try {
             check_cancelled();
             if (!model) throw std::runtime_error("Could not load GGUF. Check the file and available memory.");
-            if (device) make_context(threads);
+            if (device) context = make_context(threads);
             check_cancelled();
         } catch (...) {
+            context.reset();
             model.reset();
             throw;
         }
@@ -90,29 +104,51 @@ public:
     }
 
     template <typename Sink>
-    Stats translate(const std::string &prompt, int threads, Sink emit) {
+    Stats translate(const std::string &prompt, int threads, Sink emit,
+                    int max_output = 1024, const std::string &shared_prefix = {}) {
         check_cancelled();
         if (!model) throw std::runtime_error("No model is loaded.");
         const auto *vocab = llama_model_get_vocab(model.get());
-        auto input = tokenize(vocab, "<｜hy_begin▁of▁sentence｜><｜hy_User｜>", true);
+        const bool same_prefix = cached_prefix == shared_prefix && !prefix_tokens.empty();
+        if (!same_prefix) {
+            prefix_ready = false;
+            auto tokens = tokenize(vocab, "<｜hy_begin▁of▁sentence｜><｜hy_User｜>", true);
+            if (!shared_prefix.empty()) {
+                const auto instruction = tokenize(vocab, shared_prefix, false);
+                tokens.insert(tokens.end(), instruction.begin(), instruction.end());
+            }
+            cached_prefix = shared_prefix;
+            prefix_tokens = std::move(tokens);
+        }
+        auto input = prefix_tokens;
         const auto text = tokenize(vocab, prompt, false);
         const auto suffix = tokenize(vocab, "<｜hy_Assistant｜>", true);
         input.insert(input.end(), text.begin(), text.end());
         input.insert(input.end(), suffix.begin(), suffix.end());
 
-        constexpr int max_output = 1024;
-        const int budget = std::min(max_output, context_size - static_cast<int>(input.size()));
-        if (budget < 64) throw std::runtime_error("Translation prompt is too long.");
+        const int capacity = context_size - static_cast<int>(input.size());
+        if (capacity < 64) throw std::runtime_error("Translation prompt is too long.");
+        const int budget = std::min(std::clamp(max_output, 1, 1024), capacity);
 
-        auto context = make_context(threads);
+        if (!context) context = make_context(threads);
+        llama_set_n_threads(context.get(), threads, threads);
+        const auto memory = llama_get_memory(context.get());
+        const auto reuse = prefix_ready && !shared_prefix.empty() &&
+            llama_memory_seq_rm(memory, 0, prefix_tokens.size(), -1) ? prefix_tokens.size() : 0;
+        prefix_ready = false;
+        if (reuse == 0) llama_memory_clear(memory, false);
 
         std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(
             llama_sampler_chain_init(llama_sampler_chain_default_params()), llama_sampler_free);
         llama_sampler_chain_add(sampler.get(), llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, 1.05f, 0, 0));
-        llama_sampler_chain_add(sampler.get(), llama_sampler_init_top_k(20));
-        llama_sampler_chain_add(sampler.get(), llama_sampler_init_top_p(0.6f, 1));
-        llama_sampler_chain_add(sampler.get(), llama_sampler_init_temp(0.7f));
-        llama_sampler_chain_add(sampler.get(), llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+        if (shared_prefix.empty()) {
+            llama_sampler_chain_add(sampler.get(), llama_sampler_init_top_k(20));
+            llama_sampler_chain_add(sampler.get(), llama_sampler_init_top_p(0.6f, 1));
+            llama_sampler_chain_add(sampler.get(), llama_sampler_init_temp(0.7f));
+            llama_sampler_chain_add(sampler.get(), llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+        } else {
+            llama_sampler_chain_add(sampler.get(), llama_sampler_init_greedy());
+        }
         for (auto token : input) llama_sampler_accept(sampler.get(), token);
 
         std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch(
@@ -125,7 +161,7 @@ public:
                 throw std::runtime_error("Could not prepare translation batch.");
             }
         };
-        for (size_t index = 0; index < input.size(); ++index) {
+        for (size_t index = reuse; index < input.size(); ++index) {
             add_token(input[index], index, index + 1 == input.size());
         }
         const auto prefill_start = Clock::now();
@@ -156,7 +192,10 @@ public:
             if (result != 0) throw std::runtime_error("Token decoding failed.");
             ++decoded;
         }
-        return {load_ms, input.size() * 1000.0 / prefill_ms,
-                decoded ? decoded * 1000.0 / decode_ms : 0.0, decoded == budget};
+        prefix_ready = true;
+        const auto prefilled = input.size() - reuse;
+        return {load_ms, prefilled * 1000.0 / prefill_ms,
+                decoded ? decoded * 1000.0 / decode_ms : 0.0, decoded == budget,
+                prefilled, decoded, prefill_ms, decode_ms, reuse};
     }
 };

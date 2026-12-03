@@ -23,6 +23,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -46,7 +47,12 @@ import androidx.core.graphics.withSave
 import kotlin.math.abs
 
 @Composable
-internal fun ImageOverlay(image: OcrImage, translations: Map<Int, String>, enabled: Boolean) {
+internal fun ImageOverlay(
+    image: OcrImage,
+    translations: Map<Int, String>,
+    enabled: Boolean,
+    onViewport: (ImageRect?) -> Unit,
+) {
     key(image.bitmap) {
         var translated by rememberSaveable { mutableStateOf(true) }
         var selected by remember { mutableStateOf<Int?>(null) }
@@ -71,7 +77,7 @@ internal fun ImageOverlay(image: OcrImage, translations: Map<Int, String>, enabl
                 translations[box.index]?.let { OverlayLabel(box, it, color) }
             } else emptyList()
         }
-        OverlayPreview(image.bitmap, labels, showOverlay) { selected = it }
+        OverlayPreview(image.bitmap, labels, showOverlay, onViewport) { selected = it }
         val index = selected
         if (index != null && showOverlay) translations[index]?.let { translation ->
             AlertDialog(
@@ -99,10 +105,19 @@ internal fun ImageOverlay(image: OcrImage, translations: Map<Int, String>, enabl
 private data class OverlayLabel(val box: OverlayLineBox, val text: String, val background: Int)
 
 @Composable
-private fun OverlayPreview(bitmap: Bitmap, labels: List<OverlayLabel>, showOverlay: Boolean, onTap: (Int) -> Unit) {
+private fun OverlayPreview(
+    bitmap: Bitmap,
+    labels: List<OverlayLabel>,
+    showOverlay: Boolean,
+    onViewport: (ImageRect?) -> Unit,
+    onTap: (Int) -> Unit,
+) {
     var zoom by remember { mutableFloatStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
     var viewport by remember { mutableStateOf(IntSize.Zero) }
+    val view = ImageSize(viewport.width.toFloat(), viewport.height.toFloat())
+    val visible = fitImage(bitmap.imageSize, view, zoom).visibleRect(view, ImagePoint(pan.x, pan.y))
+    SideEffect { onViewport(visible) }
     fun panLimits(scale: Float): ImagePoint {
         val view = ImageSize(viewport.width.toFloat(), viewport.height.toFloat())
         return fitImage(bitmap.imageSize, view, scale).panLimits(view)

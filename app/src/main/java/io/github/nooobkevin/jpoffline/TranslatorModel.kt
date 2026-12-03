@@ -5,14 +5,15 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.OpenableColumns
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -23,12 +24,12 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.File
 import java.util.Locale
-import java.util.concurrent.Executors
 
 private const val MODEL_NAME = "Hy-MT3-1.8B-Q4_K_M.gguf"
 private const val BENCHMARK_TEXT = "すみません、駅はどこですか？"
 private const val PREFER_GPU = "prefer_gpu"
 private val arm64 = Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a"
+private val defaultGpu = arm64 && Build.MODEL.equals("V2419A", ignoreCase = true)
 
 enum class Screen(val label: String) { Text("Text"), Image("Image"), Benchmark("Benchmark") }
 
@@ -57,12 +58,12 @@ internal data class TranslatorState(
 class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
     private val preferences = app.getSharedPreferences("inference", Context.MODE_PRIVATE)
     private val mutable = MutableStateFlow(TranslatorState(
-        backendPreference = if (preferences.getBoolean(PREFER_GPU, false)) BackendPreference.GPU else BackendPreference.CPU,
+        backendPreference = if (preferences.getBoolean(PREFER_GPU, defaultGpu)) BackendPreference.GPU else BackendPreference.CPU,
     ))
     internal val state = mutable.asStateFlow()
-    private val executor = Executors.newSingleThreadExecutor()
-    private val worker = executor.asCoroutineDispatcher()
-    private val engine = NativeEngine()
+    private val engine = ResidentInference.engine
+    private val operationOwner = Any()
+    @Volatile private var operationCancelled = false
     private var deferredImage: Uri? = null
 
     init { refresh() }
@@ -95,7 +96,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
 
     fun refresh() = run("Checking for GGUF…") {
         val file = modelFile()
-        update { it.copy(model = file?.name, status = "") }
+        update { it.copy(model = file?.name, actualBackend = engine.actualBackend?.format(arm64), status = "") }
     }
 
     fun importModel(uri: Uri) = run("Importing GGUF…") {
@@ -189,11 +190,11 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun translate(image: Boolean) {
+    internal fun translate(image: Boolean, viewport: ImageRect? = null) {
         val input = mutable.value
         run("Loading model…") {
             if (image && input.hasLineText) {
-                translateLines(checkNotNull(input.image).lines, input.imageTarget, input.threads)
+                translateLines(checkNotNull(input.image).lines, input.imageTarget, input.threads, viewport)
                 return@run
             }
             val request = if (image) TranslationRequest(input.ocrText, input.imageTarget)
@@ -215,7 +216,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                     streamed.write(bytes)
                     display((finished + streamed.toString(Charsets.UTF_8.name()).trimEnd('\uFFFD')).joinToString("\n\n"))
                 }
-                limited = limited || stats[3] != 0.0
+                limited = limited || stats.hitLimit
                 finished.add(streamed.toString(Charsets.UTF_8.name()).trim())
                 display(finished.joinToString("\n\n"))
             }
@@ -223,56 +224,68 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun translateLines(lines: List<OcrLine>, target: Language, threads: Int) {
-        val jobs = planImageTranslation(lines, target, withContext = true).toList()
-        val total = jobs.size
-        val completed = mutableListOf<String>()
-        var limited = false
+    private fun translateLines(lines: List<OcrLine>, target: Language, threads: Int, viewport: ImageRect?) {
+        val start = SystemClock.elapsedRealtime()
+        val plan = imageBatchPlan(lines, viewport)
+        val total = plan.originals.size
+        val completed = sortedMapOf<Int, String>()
+        val loadsBefore = engine.completedLoads
+        var loadMs = 0.0
+        var prefillTokens = 0
+        var decodeTokens = 0
+        var reusedTokens = 0
+        var prefillMs = 0.0
+        var decodeMs = 0.0
         update { it.copy(imageOutput = "", imageTranslations = emptyMap(), progress = 0f) }
-        if (jobs.any { it.prompts.isNotEmpty() }) {
-            update { it.copy(status = "Loading model… 0 / $total lines") }
-            load()
-        }
-        fun translateLine(prompt: String): Pair<String, Boolean> {
-            checkCancelled()
-            val bytes = ByteArrayOutputStream()
-            val stats = engine.translate(prompt, threads) { bytes.write(it) }
-            checkCancelled()
-            return bytes.toString(Charsets.UTF_8.name()).trim() to (stats[3] != 0.0)
-        }
-        for (job in jobs) {
-            checkCancelled()
-            update { it.copy(status = "Translating: ${completed.size} / $total lines") }
-            val output = if (job.prompts.isEmpty()) job.original else job.prompts.indices.joinToString("\n") { part ->
-                val (first, hitLimit) = translateLine(job.prompts[part])
-                val (text, truncated) = if (job.needsRetry(part, first, hitLimit)) {
-                    translateLine(job.isolatedPrompts[part])
-                } else first to hitLimit
-                limited = limited || truncated
-                text
-            }.trim()
-            val display = output.ifEmpty { "[Translation unavailable]" }
-            completed += display
-            update {
-                it.copy(
-                    imageOutput = completed.joinToString("\n"),
-                    imageTranslations = it.imageTranslations + (job.index to display),
-                    progress = completed.size.toFloat() / total,
-                    status = "Translating: ${completed.size} / $total lines",
-                )
-            }
-        }
+        var ready = false
+        val result = runImageBatches(
+            plan, target, ::checkCancelled,
+            translate = { prompt, sink ->
+                if (!ready) {
+                    if (engine.actualBackend == null) update { it.copy(status = "Loading model…") }
+                    load()
+                    ready = true
+                }
+                val stats = engine.translate(prompt.body, threads, prompt.cap, prompt.prefix) { sink(it) }
+                checkCancelled()
+                loadMs = stats.loadMs
+                prefillTokens += stats.prefillTokens
+                decodeTokens += stats.decodeTokens
+                reusedTokens += stats.reusedTokens
+                prefillMs += stats.prefillMs
+                decodeMs += stats.decodeMs
+                stats.hitLimit
+            },
+            publish = { index, text ->
+                completed[index] = text
+                update {
+                    it.copy(
+                        imageOutput = completed.values.joinToString("\n"),
+                        imageTranslations = it.imageTranslations + (index to text),
+                        progress = completed.size.toFloat() / total,
+                        status = "Translating: ${completed.size} / $total lines",
+                    )
+                }
+            },
+        )
+        val elapsed = SystemClock.elapsedRealtime() - start
+        val loads = engine.completedLoads - loadsBefore
+        Log.i("JPTranslator", "Image: wall_ms=$elapsed lines=$total loads=$loads load_ms=${if (loads == 0) 0.0 else loadMs}" +
+            " prefill_tokens=$prefillTokens prefill_ms=$prefillMs decode_tokens=$decodeTokens decode_ms=$decodeMs" +
+            " reused_tokens=$reusedTokens fallback_batches=${result.fallbackBatches} retries=${result.fallbackRequests}")
+        val duration = String.format(Locale.US, "%.2f s", elapsed / 1000.0)
         update {
-            it.copy(status = if (limited) "$total / $total lines. Output limit reached; some text may be missing."
-            else "Done. $total / $total lines.")
+            it.copy(status = "$total / $total lines in $duration." +
+                if (result.limited) " Output limit reached; some original text was kept." else "")
         }
     }
 
     fun benchmark() {
         val threads = mutable.value.threads
-        run("Reloading model for benchmark…") {
+        run("Preparing model for benchmark…") {
             update { it.copy(benchmark = "") }
-            val backend = load(reload = true).format(arm64)
+            val before = engine.completedLoads
+            val backend = load().format(arm64)
             update { it.copy(status = "Running Japanese → English benchmark…") }
             val output = ByteArrayOutputStream()
             val stats = engine.translate(TranslationRequest(BENCHMARK_TEXT, Language.English).prompt(BENCHMARK_TEXT), threads) {
@@ -283,43 +296,53 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                 appendLine("Backend: $backend")
                 if (!arm64) appendLine("x86_64 functional-only; not representative of the vivo phone.")
                 appendLine("Threads: $threads")
-                appendLine(String.format(Locale.US, "Model load: %.1f ms", stats[0]))
-                appendLine(String.format(Locale.US, "Prefill: %.2f tokens/s", stats[1]))
-                appendLine(String.format(Locale.US, "Decode: %.2f tokens/s", stats[2]))
+                val loadLabel = if (engine.completedLoads == before) "Last model load (already resident)" else "Model load"
+                appendLine(String.format(Locale.US, "$loadLabel: %.1f ms", stats.loadMs))
+                appendLine(String.format(Locale.US, "Prefill: %.2f tokens/s", stats.prefillRate))
+                appendLine(String.format(Locale.US, "Decode: %.2f tokens/s", stats.decodeRate))
                 append("Translation: ${output.toString(Charsets.UTF_8.name()).trim()}")
             }
             update { it.copy(benchmark = result, status = "Benchmark complete.") }
         }
     }
 
-    private fun load(reload: Boolean = false): BackendStatus {
+    private fun load(): BackendStatus {
         val file = checkNotNull(modelFile()) { "No GGUF found. Import the model or use adb push." }
         val settings = mutable.value
         return try {
-            engine.load(file.absolutePath, settings.backendPreference, settings.threads, reload)
+            engine.load(file.absolutePath, settings.backendPreference, settings.threads)
         } finally {
             update { it.copy(actualBackend = engine.actualBackend?.format(arm64)) }
         }
     }
 
     private fun checkCancelled() {
-        if (engine.isCancelled()) throw CancellationException("Cancelled.")
+        if (operationCancelled) throw CancellationException("Cancelled.")
     }
 
     fun cancel() {
-        engine.cancel(true)
+        operationCancelled = true
+        ResidentInference.cancel(operationOwner)
         update { it.copy(status = "Cancelling…") }
     }
 
     private fun run(message: String, action: suspend () -> Unit) {
         if (mutable.value.busy) return
-        engine.cancel(false)
+        operationCancelled = false
         update { it.copy(busy = true, status = message, progress = null) }
         viewModelScope.launch {
             try {
-                withContext(worker) { action() }
+                withContext(ResidentInference.worker) {
+                    ResidentInference.begin(operationOwner) { operationCancelled }
+                    try {
+                        checkCancelled()
+                        action()
+                    } finally {
+                        ResidentInference.end()
+                    }
+                }
             } catch (failure: Exception) {
-                error(if (engine.isCancelled()) "Cancelled." else failure.localizedMessage ?: "Operation failed.")
+                error(if (operationCancelled) "Cancelled." else failure.localizedMessage ?: "Operation failed.")
             } finally {
                 update { it.copy(busy = false, progress = null) }
                 deferredImage?.let {
@@ -332,10 +355,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         deferredImage = null
-        engine.cancel(true)
-        executor.execute {
-            engine.close()
-            worker.close()
-        }
+        operationCancelled = true
+        ResidentInference.cancel(operationOwner)
     }
 }

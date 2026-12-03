@@ -89,7 +89,8 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_load(JNIEnv *env, jobject, jlon
 
 extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_io_github_nooobkevin_jpoffline_NativeEngine_translate(JNIEnv *env, jobject, jlong handle,
-                                                          jbyteArray prompt, jint threads, jobject sink) {
+                                                          jbyteArray prompt, jint threads, jint cap,
+                                                          jbyteArray prefix, jobject sink) {
     try {
         const auto method = env->GetMethodID(env->GetObjectClass(sink), "onBytes", "([B)V");
         if (!method) return nullptr;
@@ -100,11 +101,14 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_translate(JNIEnv *env, jobject,
             env->CallVoidMethod(sink, method, array);
             env->DeleteLocalRef(array);
             if (env->ExceptionCheck()) throw std::runtime_error("Could not stream token.");
-        });
+        }, cap, bytes(env, prefix));
         const jdouble values[] = {stats.load_ms, stats.prefill_per_second, stats.decode_per_second,
-                                  stats.hit_limit ? 1.0 : 0.0};
-        auto result = env->NewDoubleArray(4);
-        if (result) env->SetDoubleArrayRegion(result, 0, 4, values);
+                                  stats.hit_limit ? 1.0 : 0.0,
+                                  static_cast<double>(stats.prefill_tokens), static_cast<double>(stats.decode_tokens),
+                                  stats.prefill_ms, stats.decode_ms, static_cast<double>(stats.reused_tokens)};
+        const auto count = sizeof(values) / sizeof(*values);
+        auto result = env->NewDoubleArray(count);
+        if (result) env->SetDoubleArrayRegion(result, 0, count, values);
         return result;
     } catch (const std::exception &error) {
         report(env, error);

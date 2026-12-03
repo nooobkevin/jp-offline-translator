@@ -101,6 +101,13 @@ internal data class ImageFit(val bounds: ImageRect, val scale: Float) {
 
     fun unmap(point: ImagePoint, pan: ImagePoint) =
         ImagePoint((point.x - pan.x - bounds.left) / scale, (point.y - pan.y - bounds.top) / scale)
+
+    fun visibleRect(viewport: ImageSize, pan: ImagePoint): ImageRect? {
+        if (scale <= 0f) return null
+        val topLeft = unmap(ImagePoint(0f, 0f), pan)
+        val bottomRight = unmap(ImagePoint(viewport.width, viewport.height), pan)
+        return ImageRect(topLeft.x, topLeft.y, bottomRight.x, bottomRight.y)
+    }
 }
 
 internal fun fitImage(bitmap: ImageSize, viewport: ImageSize, zoom: Float = 1f): ImageFit {

@@ -89,6 +89,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun TranslatorScreen(translator: TranslatorModel) {
     val state by translator.state.collectAsStateWithLifecycle()
+    var imageViewport by remember(state.image?.bitmap) { mutableStateOf<ImageRect?>(null) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) {
@@ -182,13 +183,13 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                     }
                     Button(
                         enabled = state.model != null && !state.busy && (if (image) state.ocrText else state.source).isNotBlank(),
-                        onClick = { translator.translate(image) },
+                        onClick = { translator.translate(image, imageViewport) },
                     ) { Text("Translate") }
                     if (image) state.image?.let { preview ->
                         if (!state.hasLineText && state.ocrText.isNotBlank()) {
                             Text("Edited OCR text translates as plain text; the image regions are unchanged.")
                         }
-                        ImageOverlay(preview, state.imageTranslations, enabled = state.hasLineText)
+                        ImageOverlay(preview, state.imageTranslations, enabled = state.hasLineText) { imageViewport = it }
                     }
                     val output = if (image) state.imageOutput else state.output
                     if (output.isNotEmpty()) {
@@ -212,9 +213,9 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                             )
                         }
                     }
-                    Text("Applies at the next translation or benchmark when the model reloads.")
+                    Text("Changes apply at the next translation or benchmark.")
                     Text("Fixed Japanese → English prompt", style = MaterialTheme.typography.titleMedium)
-                    Text("The model is reloaded for each run. Load time can benefit from the OS file cache.")
+                    Text("The model stays loaded. Benchmarks report the most recent model load.")
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             enabled = !state.busy && state.threads > 1,

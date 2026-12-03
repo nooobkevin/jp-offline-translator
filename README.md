@@ -38,10 +38,10 @@ adb push Hy-MT3-1.8B-Q4_K_M.gguf /sdcard/Android/data/io.github.nooobkevin.jpoff
 
 ## Inference and benchmark
 
-- Uses the Chinese Default Translation and Style templates for Traditional and Simplified Chinese, and the English templates for other targets, from the [Tencent model card](https://huggingface.co/tencent/Hy-MT3-1.8B) and [GGUF README](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF). Each prompt uses a single user message and no system prompt. Temperature 0.7, top-p 0.6, top-k 20, repeat penalty 1.05.
-- A background worker streams output and supports cancellation during loading and decoding. It keeps the model loaded and creates a fresh 2,048-token context per paragraph or chunk. Long paragraphs split at sentence or word boundaries when possible, and the app warns when generation reaches its output limit.
-- **Benchmark** reloads the model and reports load time (which may benefit from the OS file cache), prefill and decode throughput, device, backend, and thread count. **Copy results** copies these values and the translated sentence. The default is four threads because higher counts can hurt performance on MT6991 ([llama.cpp #21763](https://github.com/ggml-org/llama.cpp/issues/21763)).
-- CPU is the default. The ARM CPU path retains its fixed ARMv8.6-A KleidiAI configuration with SVE and SVE2 disabled ([llama.cpp #29884](https://github.com/ggml-org/llama.cpp/issues/29884)).
+- Plain text uses the Chinese Default Translation and Style templates for Traditional and Simplified Chinese, and the English templates for other targets, from the [Tencent model card](https://huggingface.co/tencent/Hy-MT3-1.8B) and [GGUF README](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF). Plain text samples at temperature 0.7, top-p 0.6, top-k 20. The image overlay uses greedy decoding with language-specific instructions to make the output format more repeatable. Both use a repeat penalty of 1.05.
+- A background worker streams output and supports cancellation during loading and decoding. The model and its 2,048-token context stay resident in the app process, including between screens and benchmarks. Changing the backend or explicitly replacing the GGUF needs a new load. Long text splits at sentence or word boundaries when possible.
+- **Benchmark** reports the most recent load time, whether the model was already resident, prefill and decode throughput, device, backend, and thread count. **Copy results** copies these values and the translated sentence. The default is four threads because higher counts can hurt performance on MT6991 ([llama.cpp #21763](https://github.com/ggml-org/llama.cpp/issues/21763)).
+- On the vivo `V2419A`, GPU is the default unless the user has saved a preference. CPU remains the default elsewhere. The ARM CPU path retains its fixed ARMv8.6-A KleidiAI configuration with SVE and SVE2 disabled ([llama.cpp #29884](https://github.com/ggml-org/llama.cpp/issues/29884)).
 - Phrase extraction handles simple English requests, not arbitrary instructions or conversation.
 
 ### Compare CPU and Vulkan on the vivo
@@ -52,7 +52,7 @@ Android disables cooperative matrices before Vulkan initializes (`GGML_VK_DISABL
 
 On the vivo X200 Pro mini (`V2419A`, Dimensity 9400, Immortalis-G925), run **Benchmark** with four threads first on **CPU**, then on **GPU**. Verify that the second result actually says **GPU / Vulkan**, and use **Copy results** to capture both runs. Compare model load time, prefill, and decode; the load metric excludes the GPU context check, and repeated loads can benefit from the file cache.
 
-Kevin's CPU reference from December 3, 2026 at 16:51 JST (four threads): **5,618.4 ms load, 142.13 tokens/s prefill, 24.69 tokens/s decode**. GPU performance on this phone has not been measured. Emulator or host GPU results are not vivo evidence.
+Kevin's December 3, 2026 Vulkan-build benchmark on this phone: **GPU** 1,168.4 ms load, 66.67 prefill tokens/s, 139.55 decode tokens/s; **CPU** 6,933.2 ms load, 124.03 prefill tokens/s, 21.89 decode tokens/s. This benchmark uses a short sentence; it is not an end-to-end image measurement.
 
 ## Image overlay
 
@@ -60,7 +60,9 @@ Tap **Translate** on the Image tab to replace each recognized line as its transl
 
 ML Kit and the preview use the same upright, downsampled bitmap. The app clips line boxes to the image and trims intersecting boxes; text is sized from each box's image-space height and condensed horizontally when needed. The text, sampled border color, and image zoom together. Ink color follows the sampled background luminance. Line boxes are axis-aligned, so heavily skewed photos can be less precise.
 
-Each ML Kit line gets its own translation, with the immediately preceding and following OCR lines as bounded reference. The prompt asks for only the target line, using the usual Chinese model-card template for Chinese targets and English for other targets. This avoids having to split a whole-page answer that may join or reorder lines, and lets the app show progress and keep completed lines on cancellation. It costs more prompt tokens and often more model calls than isolated block translation. Empty, truncated, multiline, or number-changing contextual output gets one retry without context. That catches some spillover, not all translation errors: names and prices still need checking against the receipt.
+The image translator sends bounded batches with line breaks and numbered checkpoints. It prioritizes the part of the image in the preview when you tap Translate, and shows each completed line at its original position. A batch that fails the line count, checkpoint, numeric, or output-limit checks is retried in isolation, without rerunning other batches. It reuses the shared instruction tokens from the KV cache, skips standalone numeric/price/ID/date/symbol rows, and translates repeated text only once. Recognized trailing currency amounts are restored verbatim. Check translations of names, addresses, and receipt labels against the original; line checks cannot detect every mistranslation.
+
+The completion status reports line count and elapsed time from tapping Translate, excluding OCR and any pause before tapping. `adb logcat -s JPTranslator` records image timing, load count, prefill/decode tokens and times, cached tokens, and fallback requests for device comparisons.
 
 Editing the recognized text switches to plain-text translation because arbitrary edits cannot reliably be mapped back to image regions. Restore the original OCR text to re-enable the overlay.
 

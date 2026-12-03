@@ -1,12 +1,48 @@
 package io.github.nooobkevin.jpoffline
 
 import androidx.annotation.Keep
+import kotlinx.coroutines.asCoroutineDispatcher
+import java.util.concurrent.Executors
+
+internal data class InferenceStats(
+    val loadMs: Double,
+    val prefillRate: Double,
+    val decodeRate: Double,
+    val hitLimit: Boolean,
+    val prefillTokens: Int,
+    val decodeTokens: Int,
+    val prefillMs: Double,
+    val decodeMs: Double,
+    val reusedTokens: Int,
+)
+
+internal object ResidentInference {
+    val worker = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+    val engine = NativeEngine()
+    private var active: Any? = null
+
+    @Synchronized
+    fun begin(owner: Any, isCancelled: () -> Boolean) {
+        active = owner
+        engine.cancel(isCancelled())
+    }
+
+    @Synchronized
+    fun end() { active = null }
+
+    @Synchronized
+    fun cancel(owner: Any) {
+        if (active === owner) engine.cancel(true)
+    }
+}
 
 internal class NativeEngine {
     private var handle = 0L
     @Volatile private var cancelled = false
     private val backend = BackendSelection()
     val actualBackend get() = backend.actual
+    var completedLoads = 0
+        private set
 
     private fun start(): Long {
         if (handle == 0L) {
@@ -28,15 +64,28 @@ internal class NativeEngine {
 
     fun isCancelled(): Boolean = cancelled
 
-    fun load(path: String, preference: BackendPreference, threads: Int, reload: Boolean): BackendStatus =
+    fun load(path: String, preference: BackendPreference, threads: Int): BackendStatus =
         backend.load(
-            path, preference, reload, ::isCancelled,
-            loadCpu = { load(start(), path.encodeToByteArray(), false, threads) },
-            loadVulkan = { load(start(), path.encodeToByteArray(), true, threads).decodeToString() },
+            path, preference, false, ::isCancelled,
+            loadCpu = { load(start(), path.encodeToByteArray(), false, threads); completedLoads++ },
+            loadVulkan = {
+                load(start(), path.encodeToByteArray(), true, threads).decodeToString().also { completedLoads++ }
+            },
         )
 
-    fun translate(prompt: String, threads: Int, sink: TokenSink): DoubleArray =
-        translate(start(), prompt.encodeToByteArray(), threads, sink)
+    fun translate(
+        prompt: String,
+        threads: Int,
+        cap: Int = 1024,
+        prefix: String = "",
+        sink: TokenSink,
+    ): InferenceStats {
+        val stats = translate(start(), prompt.encodeToByteArray(), threads, cap, prefix.encodeToByteArray(), sink)
+        return InferenceStats(
+            stats[0], stats[1], stats[2], stats[3] != 0.0, stats[4].toInt(), stats[5].toInt(),
+            stats[6], stats[7], stats[8].toInt(),
+        )
+    }
 
     @Synchronized
     fun close() {
@@ -54,5 +103,12 @@ internal class NativeEngine {
     private external fun destroy(handle: Long)
     private external fun setCancelled(handle: Long, cancelled: Boolean)
     private external fun load(handle: Long, path: ByteArray, gpu: Boolean, threads: Int): ByteArray
-    private external fun translate(handle: Long, prompt: ByteArray, threads: Int, sink: TokenSink): DoubleArray
+    private external fun translate(
+        handle: Long,
+        prompt: ByteArray,
+        threads: Int,
+        cap: Int,
+        prefix: ByteArray,
+        sink: TokenSink,
+    ): DoubleArray
 }
