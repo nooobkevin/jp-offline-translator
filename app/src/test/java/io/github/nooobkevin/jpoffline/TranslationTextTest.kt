@@ -6,14 +6,47 @@ import org.junit.Test
 
 class TranslationTextTest {
     @Test
-    fun usesOfficialDefaultTemplateAndFullLanguageNames() {
-        val request = textRequest("駅はどこですか？", Language.TraditionalChinese)
+    fun usesChineseDefaultTemplateForTraditionalChinese() {
+        val request = textRequest("すみません、駅はどこですか？", Language.TraditionalChinese)
         assertEquals(
-            "Translate the following text into Traditional Chinese. " +
-                "Note that you should only output the translated result without any additional explanation:\n\n駅はどこですか？",
+            "将以下文本翻译为繁体中文，注意只需要输出翻译后的结果，不要额外解释：\n\nすみません、駅はどこですか？",
             request.prompt(request.text),
         )
-        assertTrue(TranslationRequest("駅", Language.SimplifiedChinese).prompt("駅").contains("into Simplified Chinese."))
+    }
+
+    @Test
+    fun usesChineseDefaultTemplateForSimplifiedChinese() {
+        val request = textRequest("切符売り場はどこですか？", Language.SimplifiedChinese)
+        assertEquals(
+            "将以下文本翻译为简体中文，注意只需要输出翻译后的结果，不要额外解释：\n\n切符売り場はどこですか？",
+            request.prompt(request.text),
+        )
+    }
+
+    @Test
+    fun keepsEnglishDefaultTemplateForEnglishAndJapanese() {
+        assertEquals(
+            "Translate the following text into English. " +
+                "Note that you should only output the translated result without any additional explanation:\n\n駅",
+            TranslationRequest("駅", Language.English).prompt("駅"),
+        )
+        assertEquals(
+            "Translate the following text into Japanese. " +
+                "Note that you should only output the translated result without any additional explanation:\n\nstation",
+            TranslationRequest("station", Language.Japanese).prompt("station"),
+        )
+    }
+
+    @Test
+    fun usesChineseStyleTemplateForPoliteChineseTargets() {
+        assertEquals(
+            "请将以下文本翻译为繁体中文。\n注意翻译的风格要严格符合【礼貌】\n\n駅",
+            TranslationRequest("駅", Language.TraditionalChinese, polite = true).prompt("駅"),
+        )
+        assertEquals(
+            "请将以下文本翻译为简体中文。\n注意翻译的风格要严格符合【礼貌】\n\n駅",
+            TranslationRequest("駅", Language.SimplifiedChinese, polite = true).prompt("駅"),
+        )
     }
 
     @Test

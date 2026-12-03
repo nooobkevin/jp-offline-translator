@@ -1,19 +1,24 @@
 package io.github.nooobkevin.jpoffline
 
-enum class Language(val label: String, val modelName: String = label) {
+enum class Language(val label: String, val chineseName: String? = null) {
     English("English"),
-    TraditionalChinese("Traditional Chinese"),
-    SimplifiedChinese("Simplified Chinese"),
+    TraditionalChinese("Traditional Chinese", "繁体中文"),
+    SimplifiedChinese("Simplified Chinese", "简体中文"),
     Japanese("Japanese"),
 }
 
 data class TranslationRequest(val text: String, val target: Language, val polite: Boolean = false) {
-    fun prompt(chunk: String): String = if (polite) {
-        "Please translate the following text into ${target.modelName}. " +
-            "Note that the translation style must strictly conform to [polite]:\n\n$chunk"
-    } else {
-        "Translate the following text into ${target.modelName}. " +
-            "Note that you should only output the translated result without any additional explanation:\n\n$chunk"
+    fun prompt(chunk: String): String = when {
+        target.chineseName != null && polite ->
+            "请将以下文本翻译为${target.chineseName}。\n注意翻译的风格要严格符合【礼貌】\n\n$chunk"
+        target.chineseName != null ->
+            "将以下文本翻译为${target.chineseName}，注意只需要输出翻译后的结果，不要额外解释：\n\n$chunk"
+        polite ->
+            "Please translate the following text into ${target.label}. " +
+                "Note that the translation style must strictly conform to [polite]:\n\n$chunk"
+        else ->
+            "Translate the following text into ${target.label}. " +
+                "Note that you should only output the translated result without any additional explanation:\n\n$chunk"
     }
 }
 
