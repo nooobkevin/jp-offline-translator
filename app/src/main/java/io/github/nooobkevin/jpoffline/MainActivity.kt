@@ -44,8 +44,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.core.content.FileProvider
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -181,15 +185,19 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                         onClick = { translator.translate(image) },
                     ) { Text("Translate") }
                     if (image) state.image?.let { preview ->
-                        if (!state.hasBlockText && state.ocrText.isNotBlank()) {
+                        if (!state.hasLineText && state.ocrText.isNotBlank()) {
                             Text("Edited OCR text translates as plain text; the image regions are unchanged.")
                         }
-                        ImageOverlay(preview, state.imageTranslations, enabled = state.hasBlockText)
+                        ImageOverlay(preview, state.imageTranslations, enabled = state.hasLineText)
                     }
                     val output = if (image) state.imageOutput else state.output
                     if (output.isNotEmpty()) {
-                        Text(if (image) "Plain-text translation" else "Translation", style = MaterialTheme.typography.titleMedium)
-                        SelectionContainer { Text(output) }
+                        if (image) {
+                            TranslatedTextPanel(output, isOverlay = state.hasLineText)
+                        } else {
+                            Text("Translation", style = MaterialTheme.typography.titleMedium)
+                            SelectionContainer { Text(output) }
+                        }
                     }
                 }
                 Screen.Benchmark -> {
@@ -248,6 +256,33 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TranslatedTextPanel(output: String, isOverlay: Boolean) {
+    val context = LocalContext.current
+    var selection by remember(output) { mutableStateOf(TextFieldValue(output)) }
+    val focus = remember { FocusRequester() }
+    val title = if (isOverlay) "Translated text" else "Plain-text translation"
+    OutlinedTextField(
+        value = selection,
+        onValueChange = { selection = it },
+        label = { Text(title) },
+        readOnly = true,
+        modifier = Modifier.fillMaxWidth().focusRequester(focus),
+        maxLines = 10,
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        TextButton(onClick = {
+            focus.requestFocus()
+            selection = selection.copy(selection = TextRange(0, output.length))
+        }) {
+            Text("Select all")
+        }
+        OutlinedButton(onClick = {
+            context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(title, output))
+        }) { Text("Copy all") }
     }
 }
 

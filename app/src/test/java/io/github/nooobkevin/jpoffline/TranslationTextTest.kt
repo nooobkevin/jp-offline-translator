@@ -65,15 +65,15 @@ class TranslationTextTest {
     }
 
     @Test
-    fun ordersHorizontalOcrBlocksByRowAndColumn() {
+    fun ordersHorizontalOcrLinesByRowAndColumn() {
         assertEquals(
             listOf("左", "右", "下"),
-            orderOcrBlocks(
+            orderOcrLines(
                 listOf(
-                    OcrBlock(" 下 ", 4, 70, 90),
-                    OcrBlock("右", 80, 10, 30),
-                    OcrBlock("左", 20, 12, 32),
-                    OcrBlock(" ", 0, 0, 1),
+                    OcrLine(" 下 ", 4, 70, 90),
+                    OcrLine("右", 80, 10, 30),
+                    OcrLine("左", 20, 12, 32),
+                    OcrLine(" ", 0, 0, 1),
                 ),
             ).map { it.text.trim() },
         )

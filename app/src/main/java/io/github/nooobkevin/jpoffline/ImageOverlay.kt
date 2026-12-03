@@ -1,31 +1,34 @@
 package io.github.nooobkevin.jpoffline
 
 import android.graphics.Bitmap
-import android.graphics.Color
-import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
-import android.text.Layout
-import android.text.StaticLayout
-import android.text.TextPaint
-import android.text.TextUtils
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -33,21 +36,20 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.graphics.withSave
 import kotlin.math.abs
-import kotlin.math.min
-import kotlin.math.roundToInt
 
 @Composable
 internal fun ImageOverlay(image: OcrImage, translations: Map<Int, String>, enabled: Boolean) {
     key(image.bitmap) {
         var translated by rememberSaveable { mutableStateOf(true) }
+        var selected by remember { mutableStateOf<Int?>(null) }
         val showOverlay = translated && enabled
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(selected = !showOverlay, onClick = { translated = false }, label = { Text("Original") })
@@ -58,15 +60,46 @@ internal fun ImageOverlay(image: OcrImage, translations: Map<Int, String>, enabl
                 label = { Text("Translation") },
             )
         }
-        val labels = if (showOverlay) translations.mapNotNull { (index, text) ->
-            image.blocks[index].region?.let { it to text }
-        } else emptyList()
-        OverlayPreview(image.bitmap, labels, showOverlay)
+        val backgrounds = remember(image) {
+            layoutLineBoxes(image.lines.map { it.region }, image.bitmap.imageSize).map { box ->
+                val color = sampleLineBackground(box.bounds, image.bitmap.width, image.bitmap.height, image.bitmap::getPixel)
+                box to color
+            }
+        }
+        val labels = remember(showOverlay, backgrounds, translations) {
+            if (showOverlay) backgrounds.mapNotNull { (box, color) ->
+                translations[box.index]?.let { OverlayLabel(box, it, color) }
+            } else emptyList()
+        }
+        OverlayPreview(image.bitmap, labels, showOverlay) { selected = it }
+        val index = selected
+        if (index != null && showOverlay) translations[index]?.let { translation ->
+            AlertDialog(
+                onDismissRequest = { selected = null },
+                title = { Text("Line translation") },
+                text = {
+                    SelectionContainer {
+                        Column(
+                            Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text("Original", style = MaterialTheme.typography.labelLarge)
+                            Text(image.lines[index].text)
+                            Text("Translation", style = MaterialTheme.typography.labelLarge)
+                            Text(translation)
+                        }
+                    }
+                },
+                confirmButton = { TextButton(onClick = { selected = null }) { Text("Close") } },
+            )
+        }
     }
 }
 
+private data class OverlayLabel(val box: OverlayLineBox, val text: String, val background: Int)
+
 @Composable
-private fun OverlayPreview(bitmap: Bitmap, labels: List<Pair<ImageQuad, String>>, showOverlay: Boolean) {
+private fun OverlayPreview(bitmap: Bitmap, labels: List<OverlayLabel>, showOverlay: Boolean, onTap: (Int) -> Unit) {
     var zoom by remember { mutableFloatStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
     var viewport by remember { mutableStateOf(IntSize.Zero) }
@@ -83,6 +116,11 @@ private fun OverlayPreview(bitmap: Bitmap, labels: List<Pair<ImageQuad, String>>
         pan = clampPan(pan * (next / zoom) + panChange, next)
         zoom = next
     }
+    val hitTest by rememberUpdatedState<(Offset) -> Unit> { tap ->
+        val view = ImageSize(viewport.width.toFloat(), viewport.height.toFloat())
+        val fit = fitImage(bitmap.imageSize, view, zoom)
+        hitOverlayLine(labels.map { it.box }, fit, ImagePoint(pan.x, pan.y), ImagePoint(tap.x, tap.y))?.let(onTap)
+    }
     Box(
         Modifier.fillMaxWidth().height(340.dp).clipToBounds()
             .background(MaterialTheme.colorScheme.surfaceVariant)
@@ -98,33 +136,34 @@ private fun OverlayPreview(bitmap: Bitmap, labels: List<Pair<ImageQuad, String>>
                 },
                 lockRotationOnZoomPan = true,
             )
+            .pointerInput(Unit) { detectTapGestures { hitTest(it) } }
             .semantics { contentDescription = if (showOverlay) "Image with translation overlay" else "Original image" }
             .drawWithCache {
-                val fit = fitImage(bitmap.imageSize, ImageSize(size.width, size.height), zoom)
-                val rect = fit.bounds.run { RectF(left, top, right, bottom) }
+                val view = ImageSize(size.width, size.height)
+                val imageRect = RectF(0f, 0f, bitmap.width.toFloat(), bitmap.height.toFloat())
                 val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-                val background = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xEBFFF9EA.toInt() }
-                val minText = 12.sp.toPx().roundToInt().coerceAtLeast(1)
-                val maxText = 64.sp.toPx().roundToInt()
-                val overlays = labels.mapNotNull { (quad, text) ->
-                    prepareOverlay(quad.map(fit::map), text, minText, maxText)
-                }
+                val background = Paint()
+                val overlays = labels.map(::prepareOverlay)
                 onDrawBehind {
+                    val fit = fitImage(bitmap.imageSize, view, zoom)
                     val canvas = drawContext.canvas.nativeCanvas
                     canvas.withSave {
-                        translate(pan.x, pan.y)
-                        clipRect(rect)
-                        drawBitmap(bitmap, null, rect, bitmapPaint)
+                        translate(fit.bounds.left + pan.x, fit.bounds.top + pan.y)
+                        scale(fit.scale, fit.scale)
+                        clipRect(imageRect)
+                        drawBitmap(bitmap, null, imageRect, bitmapPaint)
                         overlays.forEach { overlay ->
+                            val (left, top, right, bottom) = overlay.label.box.bounds
                             withSave {
-                                concat(overlay.matrix)
-                                clipRect(0f, 0f, overlay.size.width, overlay.size.height)
-                                drawRect(0f, 0f, overlay.size.width, overlay.size.height, background)
-                                translate(
-                                    (overlay.size.width - overlay.layout.width) / 2,
-                                    (overlay.size.height - overlay.layout.height) / 2,
+                                clipRect(left, top, right, bottom)
+                                background.color = overlay.label.background
+                                drawRect(left, top, right, bottom, background)
+                                drawText(
+                                    overlay.text,
+                                    left + (right - left) * 0.02f,
+                                    (top + bottom) / 2f + overlay.baselineOffset,
+                                    overlay.ink,
                                 )
-                                overlay.layout.draw(this)
                             }
                         }
                     }
@@ -133,43 +172,20 @@ private fun OverlayPreview(bitmap: Bitmap, labels: List<Pair<ImageQuad, String>>
     )
 }
 
-private data class PreparedOverlay(val matrix: Matrix, val size: ImageSize, val layout: StaticLayout)
+private data class PreparedOverlay(val label: OverlayLabel, val text: String, val ink: Paint, val baselineOffset: Float)
 
-private fun prepareOverlay(quad: ImageQuad, text: String, minimum: Int, maximum: Int): PreparedOverlay? {
-    val area = quad.layoutSize
-    val padding = min(area.width, area.height) * 0.06f
-    val width = (area.width - padding * 2).toInt()
-    val height = (area.height - padding * 2).toInt()
-    if (width <= 0 || height <= 0) return null
-    fun layout(size: Int, lines: Int? = null): StaticLayout {
-        val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = size.toFloat()
-            color = Color.BLACK
-        }
-        val builder = StaticLayout.Builder.obtain(text, 0, text.length, paint, width)
-            .setAlignment(Layout.Alignment.ALIGN_CENTER)
-        if (lines != null) builder.setMaxLines(lines).setEllipsize(TextUtils.TruncateAt.END)
-        return builder.build()
+private val lineWhitespace = Regex("\\s+")
+
+private fun prepareOverlay(label: OverlayLabel): PreparedOverlay {
+    val bounds = label.box.bounds
+    val text = label.text.replace(lineWhitespace, " ")
+    val ink = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+        color = contrastInk(label.background)
+        textSize = 1f
+        val metrics = fontMetrics
+        textSize = lineFontSize(bounds, metrics.bottom - metrics.top)
+        textScaleX = lineWidthScale(bounds, measureText(text))
     }
-    val measured = mutableMapOf<Int, StaticLayout>()
-    val fitted = fitOverlayText(minimum, maximum, height) { size ->
-        val candidate = measured.getOrPut(size) { layout(size) }
-        IntArray(candidate.lineCount) { candidate.getLineBottom(it) }
-    } ?: return null
-    val full = measured.getValue(fitted.sizePx)
-    val final = if (fitted.maxLines == null) full
-    else {
-        if (full.paint.measureText("…") > width) return null
-        var lines = fitted.maxLines
-        var clipped = layout(fitted.sizePx, lines)
-        while (clipped.height > height && lines > 1) {
-            clipped = layout(fitted.sizePx, --lines)
-        }
-        clipped
-    }
-    if (final.height > height) return null
-    val source = ImageRect(0f, 0f, area.width, area.height).quad().points.toCoordinates()
-    val matrix = Matrix()
-    if (!matrix.setPolyToPoly(source, 0, quad.points.toCoordinates(), 0, 4)) return null
-    return PreparedOverlay(matrix, area, final)
+    val metrics = ink.fontMetrics
+    return PreparedOverlay(label, text, ink, -(metrics.top + metrics.bottom) / 2f)
 }

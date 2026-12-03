@@ -8,8 +8,8 @@ import android.media.ExifInterface
 import android.net.Uri
 import java.io.IOException
 
-internal data class OcrImage(val bitmap: Bitmap, val blocks: List<OcrBlock>) {
-    val text: String = blocks.joinToString("\n\n") { it.text.trim() }
+internal data class OcrImage(val bitmap: Bitmap, val lines: List<OcrLine>) {
+    val text: String = lines.joinToString("\n") { it.text.trim() }
 }
 
 internal val Bitmap.imageSize: ImageSize get() = ImageSize(width.toFloat(), height.toFloat())

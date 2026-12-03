@@ -51,7 +51,7 @@ internal data class TranslatorState(
     val imageTarget: Language = Language.English,
     val threads: Int = 4,
 ) {
-    val hasBlockText get() = image?.text == ocrText && ocrText.isNotBlank()
+    val hasLineText get() = image?.text == ocrText && ocrText.isNotBlank()
 }
 
 class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
@@ -160,21 +160,21 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             try {
                 val result = recognizer.process(InputImage.fromBitmap(bitmap, 0)).await()
                 checkCancelled()
-                val blocks = orderOcrBlocks(result.textBlocks.map { block ->
-                    val box = block.boundingBox
+                val lines = orderOcrLines(result.textBlocks.flatMap { it.lines }.map { line ->
+                    val box = line.boundingBox
                     val bounds = box?.let {
                         ImageRect(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat())
                     }
-                    val corners = block.cornerPoints.orEmpty().map { ImagePoint(it.x.toFloat(), it.y.toFloat()) }
-                    OcrBlock(
-                        block.text,
+                    val corners = line.cornerPoints.orEmpty().map { ImagePoint(it.x.toFloat(), it.y.toFloat()) }
+                    OcrLine(
+                        line.text,
                         box?.left ?: corners.minOfOrNull { it.x.toInt() } ?: 0,
                         box?.top ?: corners.minOfOrNull { it.y.toInt() } ?: 0,
                         box?.bottom ?: corners.maxOfOrNull { it.y.toInt() } ?: 0,
                         overlayRegion(bounds, corners),
                     )
                 })
-                val recognized = OcrImage(bitmap, blocks)
+                val recognized = OcrImage(bitmap, lines)
                 update {
                     it.copy(
                         image = recognized,
@@ -192,8 +192,8 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
     fun translate(image: Boolean) {
         val input = mutable.value
         run("Loading model…") {
-            if (image && input.hasBlockText) {
-                translateBlocks(checkNotNull(input.image).blocks, input.imageTarget, input.threads)
+            if (image && input.hasLineText) {
+                translateLines(checkNotNull(input.image).lines, input.imageTarget, input.threads)
                 return@run
             }
             val request = if (image) TranslationRequest(input.ocrText, input.imageTarget)
@@ -223,41 +223,48 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun translateBlocks(blocks: List<OcrBlock>, target: Language, threads: Int) {
-        val jobs = planImageTranslation(blocks, target).toList()
+    private fun translateLines(lines: List<OcrLine>, target: Language, threads: Int) {
+        val jobs = planImageTranslation(lines, target, withContext = true).toList()
         val total = jobs.size
         val completed = mutableListOf<String>()
         var limited = false
         update { it.copy(imageOutput = "", imageTranslations = emptyMap(), progress = 0f) }
         if (jobs.any { it.prompts.isNotEmpty() }) {
-            update { it.copy(status = "Loading model… 0 / $total blocks") }
+            update { it.copy(status = "Loading model… 0 / $total lines") }
             load()
+        }
+        fun translateLine(prompt: String): Pair<String, Boolean> {
+            checkCancelled()
+            val bytes = ByteArrayOutputStream()
+            val stats = engine.translate(prompt, threads) { bytes.write(it) }
+            checkCancelled()
+            return bytes.toString(Charsets.UTF_8.name()).trim() to (stats[3] != 0.0)
         }
         for (job in jobs) {
             checkCancelled()
-            update { it.copy(status = "Translating: ${completed.size} / $total blocks") }
-            val output = if (job.prompts.isEmpty()) job.original else job.prompts.joinToString("\n") { prompt ->
-                checkCancelled()
-                val bytes = ByteArrayOutputStream()
-                val stats = engine.translate(prompt, threads) { bytes.write(it) }
-                checkCancelled()
-                limited = limited || stats[3] != 0.0
-                bytes.toString(Charsets.UTF_8.name()).trim()
+            update { it.copy(status = "Translating: ${completed.size} / $total lines") }
+            val output = if (job.prompts.isEmpty()) job.original else job.prompts.indices.joinToString("\n") { part ->
+                val (first, hitLimit) = translateLine(job.prompts[part])
+                val (text, truncated) = if (job.needsRetry(part, first, hitLimit)) {
+                    translateLine(job.isolatedPrompts[part])
+                } else first to hitLimit
+                limited = limited || truncated
+                text
             }.trim()
-            completed += output.ifEmpty { job.original }
+            val display = output.ifEmpty { "[Translation unavailable]" }
+            completed += display
             update {
                 it.copy(
-                    imageOutput = completed.joinToString("\n\n"),
-                    imageTranslations = if (job.prompts.isEmpty() || output.isEmpty()) it.imageTranslations
-                    else it.imageTranslations + (job.index to output),
+                    imageOutput = completed.joinToString("\n"),
+                    imageTranslations = it.imageTranslations + (job.index to display),
                     progress = completed.size.toFloat() / total,
-                    status = "Translating: ${completed.size} / $total blocks",
+                    status = "Translating: ${completed.size} / $total lines",
                 )
             }
         }
         update {
-            it.copy(status = if (limited) "$total / $total blocks. Output limit reached; some text may be missing."
-            else "Done. $total / $total blocks.")
+            it.copy(status = if (limited) "$total / $total lines. Output limit reached; some text may be missing."
+            else "Done. $total / $total lines.")
         }
     }
 

@@ -87,17 +87,62 @@ class OverlayGeometryTest {
     }
 
     @Test
-    fun binarySearchUsesLargestSizeThatFitsEveryLine() {
-        assertEquals(
-            OverlayTextFit(17),
-            fitOverlayText(12, 40, 35) { size -> intArrayOf(size, size * 2) },
-        )
+    fun lineFontComesFromImageBoxHeightAndScalesWithZoom() {
+        val bounds = ImageRect(6f, 4f, 106f, 14f)
+        val image = ImageSize(200f, 100f)
+        val viewport = ImageSize(100f, 100f)
+        val font = lineFontSize(bounds, 1.2f)
+        val fit = fitImage(image, viewport)
+        val zoomed = fitImage(image, viewport, 4f)
+        assertEquals(7f, font, 0.001f)
+        assertEquals(3.5f, font * fit.scale, 0.001f)
+        assertEquals(14f, font * zoomed.scale, 0.001f)
     }
 
     @Test
-    fun atFontFloorEllipsizesLastVisibleLineOrLeavesImageIntact() {
-        val threeLines: (Int) -> IntArray = { intArrayOf(it + 2, it * 2 + 2, it * 3 + 2) }
-        assertEquals(OverlayTextFit(12, maxLines = 2), fitOverlayText(12, 40, 26, threeLines))
-        assertNull(fitOverlayText(12, 40, 13, threeLines))
+    fun tinyLabelsCondenseInsteadOfUsingAFloorOrEllipsis() {
+        val box = ImageRect(20f, 1f, 25f, 3f)
+        assertEquals(1.68f, lineFontSize(box, 1f), 0.001f)
+        assertEquals(0.24f, lineWidthScale(box, 20f), 0.001f)
+        assertEquals(1f, lineWidthScale(box, 2f), 0f)
+    }
+
+    @Test
+    fun clipsBoundsAndSplitsOverlapBetweenAdjacentLinesAndColumns() {
+        val regions = listOf(
+            ImageRect(-10f, 4f, 70f, 20f), ImageRect(60f, 4f, 120f, 20f),
+            ImageRect(0f, 16f, 70f, 30f), ImageRect(110f, 0f, 150f, 30f),
+        ).map(ImageRect::quad)
+        val boxes = layoutLineBoxes(regions, ImageSize(100f, 30f))
+        assertEquals(listOf(0, 1, 2), boxes.map { it.index })
+        assertEquals(0f, boxes.first().bounds.left, 0f)
+        assertEquals(100f, boxes[1].bounds.right, 0f)
+        for (first in boxes.indices) for (second in first + 1 until boxes.size) {
+            assertNull(boxes[first].bounds.intersect(boxes[second].bounds))
+        }
+    }
+
+    @Test
+    fun hitsThePaintedLineAfterZoomAndPanButNotOutsideIt() {
+        val boxes = layoutLineBoxes(listOf(null, ImageRect(10f, 12f, 60f, 20f).quad()), ImageSize(100f, 60f))
+        val fit = fitImage(ImageSize(100f, 60f), ImageSize(150f, 200f), 3f)
+        val pan = ImagePoint(25f, -7f)
+        fun tap(x: Float, y: Float) = fit.map(ImagePoint(x, y)).let { ImagePoint(it.x + pan.x, it.y + pan.y) }
+        assertEquals(1, hitOverlayLine(boxes, fit, pan, tap(40f, 16f)))
+        assertNull(hitOverlayLine(boxes, fit, pan, tap(40f, 23f)))
+        assertNull(hitOverlayLine(boxes, fit, pan, tap(101f, 16f)))
+    }
+
+    @Test
+    fun samplesBorderWithoutUsingCoveredInkAndPicksContrastingText() {
+        val paper = 0xffece0ba.toInt()
+        val black = 0xff000000.toInt()
+        val box = ImageRect(0f, 4f, 14f, 12f)
+        val result = sampleLineBackground(box, 16, 16) { column, row ->
+            if (box.contains(ImagePoint(column.toFloat(), row.toFloat())) || column == 2) black else paper
+        }
+        assertEquals(paper, result)
+        assertEquals(black, contrastInk(result))
+        assertEquals(0xffffffff.toInt(), contrastInk(0xff263048.toInt()))
     }
 }

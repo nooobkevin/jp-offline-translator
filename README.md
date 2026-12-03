@@ -56,11 +56,13 @@ Kevin's CPU reference from December 3, 2026 at 16:51 JST (four threads): **5,618
 
 ## Image overlay
 
-Tap **Translate** on the Image tab to replace each recognized region as its translation finishes. Switch between **Original** and **Translation** without losing the current zoom or pan. Pinch to zoom and drag to pan when zoomed. Small regions may need zooming before there is room for readable text. The selectable **Plain-text translation** below the image includes the full result even when a label is ellipsized or a block has no usable geometry.
+Tap **Translate** on the Image tab to replace each recognized line as its translation finishes. **Original** and **Translation** keep the same pan and zoom. At fit scale, small receipt lines may still need zooming to read, but the app draws their translations instead of hiding them or adding ellipses. Tap a translated line to read the full original and translation. The **Translated text** panel lists completed lines in reading order, with **Select all** and **Copy all**; it also includes text without usable overlay geometry.
 
-The app samples large photos and applies EXIF orientation once before passing the same upright bitmap to ML Kit and the preview. The preview fits that bitmap with letterboxing and maps the OCR corners through the same zoom and pan. It uses ML Kit blocks rather than lines to preserve sentence context and reduce model calls. Blocks translate independently in horizontal reading order, usually with one prompt each (long blocks are chunked), so a model cannot shorten the list by merging blocks. Blocks containing only numbers, punctuation, and whitespace are kept as-is; Latin text is not assumed to be in the target language.
+ML Kit and the preview use the same upright, downsampled bitmap. The app clips line boxes to the image and trims intersecting boxes; text is sized from each box's image-space height and condensed horizontally when needed. The text, sampled border color, and image zoom together. Ink color follows the sampled background luminance. Line boxes are axis-aligned, so heavily skewed photos can be less precise.
 
-Block progress and **Cancel** are available during translation, and completed blocks remain visible after cancellation. Editing the combined OCR text switches to plain-text translation because arbitrary edits cannot reliably be assigned back to image regions. Restore the original text to re-enable the overlay.
+Each ML Kit line gets its own translation, with the immediately preceding and following OCR lines as bounded reference. The prompt asks for only the target line, using the usual Chinese model-card template for Chinese targets and English for other targets. This avoids having to split a whole-page answer that may join or reorder lines, and lets the app show progress and keep completed lines on cancellation. It costs more prompt tokens and often more model calls than isolated block translation. Empty, truncated, multiline, or number-changing contextual output gets one retry without context. That catches some spillover, not all translation errors: names and prices still need checking against the receipt.
+
+Editing the recognized text switches to plain-text translation because arbitrary edits cannot reliably be mapped back to image regions. Restore the original OCR text to re-enable the overlay.
 
 ## Host model smoke test
 
