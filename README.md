@@ -6,7 +6,7 @@ The **Text** screen also translates into Japanese. A request like `How do I say 
 
 ## Build and install
 
-Install JDK 21, the Android SDK and command-line tools, Android platform 35, build-tools 35.0.0, NDK 28.2.13676358, and CMake 3.31.6. Set `JAVA_HOME` and `ANDROID_HOME`.
+Install JDK 21, the Android SDK and command-line tools, Android platform 35, build-tools 35.0.0, NDK 28.2.13676358, CMake 3.31.6, and a host C/C++ toolchain and Ninja available on `PATH`. Set `JAVA_HOME` and `ANDROID_HOME`.
 
 ```sh
 git clone --recurse-submodules https://github.com/nooobkevin/jp-offline-translator.git
@@ -21,6 +21,8 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 The debug APK targets API 35 and runs on API 29 or newer. The ARM build is specifically for ARMv8.6-A with dot product and i8mm, not older ARM phones. The x86_64 build is for emulator functional checks; **its token rates are not representative of the vivo phone**. The first build needs network access for dependencies. The installed app does not have the `INTERNET` permission. The build rejects declarations in app source and merged manifests; a removal directive strips the permission contributed by ML Kit's transport dependency.
 
 The APK retains `ACCESS_NETWORK_STATE` from ML Kit's datatransport dependency to avoid risking runtime failures in that dependency without an OCR runtime test. It allows querying connectivity state, not opening network sockets without `INTERNET`.
+
+The build enables `GGML_VULKAN=ON` for `arm64-v8a` and `x86_64`. CMake uses the pinned NDK's host `glslc` (shaderc) and fetches checksum-pinned Vulkan and SPIR-V headers. Only compiled shaders and backend code ship in the APK; the JNI library links to Android's system `libvulkan.so`.
 
 ## Load the model
 
@@ -39,8 +41,18 @@ adb push Hy-MT3-1.8B-Q4_K_M.gguf /sdcard/Android/data/io.github.nooobkevin.jpoff
 - Uses the Chinese Default Translation and Style templates for Traditional and Simplified Chinese, and the English templates for other targets, from the [Tencent model card](https://huggingface.co/tencent/Hy-MT3-1.8B) and [GGUF README](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF). Each prompt uses a single user message and no system prompt. Temperature 0.7, top-p 0.6, top-k 20, repeat penalty 1.05.
 - A background worker streams output and supports cancellation during loading and decoding. It keeps the model loaded and creates a fresh 2,048-token context per paragraph or chunk. Long paragraphs split at sentence or word boundaries when possible, and the app warns when generation reaches its output limit.
 - **Benchmark** reloads the model and reports load time (which may benefit from the OS file cache), prefill and decode throughput, device, backend, and thread count. **Copy results** copies these values and the translated sentence. The default is four threads because higher counts can hurt performance on MT6991 ([llama.cpp #21763](https://github.com/ggml-org/llama.cpp/issues/21763)).
-- CPU only. The ARM build uses a single fixed ARMv8.6-A KleidiAI configuration, with SVE and SVE2 disabled ([llama.cpp #29884](https://github.com/ggml-org/llama.cpp/issues/29884)). No Vulkan or OpenCL.
+- CPU is the default. The ARM CPU path retains its fixed ARMv8.6-A KleidiAI configuration with SVE and SVE2 disabled ([llama.cpp #29884](https://github.com/ggml-org/llama.cpp/issues/29884)).
 - Phrase extraction handles simple English requests, not arbitrary instructions or conversation.
+
+### Compare CPU and Vulkan on the vivo
+
+In **Benchmark → Preferred backend**, select **CPU** or **GPU**. The app saves the choice, and the next translation or benchmark reloads the model if the choice changed. No app restart is needed. If Vulkan finds no usable GPU or fails to initialize or load the model/context, the app automatically loads on CPU. **Loaded backend** and the benchmark's **Backend** line show what actually ran: the Vulkan device name on success, or CPU with the Vulkan failure reason on fallback.
+
+Android disables cooperative matrices before Vulkan initializes (`GGML_VK_DISABLE_COOPMAT=1` and `GGML_VK_DISABLE_COOPMAT2=1`) because of the Mali-G925 risk tracked in [llama.cpp #30006](https://github.com/ggml-org/llama.cpp/issues/30006). No OpenCL or NPU backend is included.
+
+On the vivo X200 Pro mini (`V2419A`, Dimensity 9400, Immortalis-G925), run **Benchmark** with four threads first on **CPU**, then on **GPU**. Verify that the second result actually says **GPU / Vulkan**, and use **Copy results** to capture both runs. Compare model load time, prefill, and decode; the load metric excludes the GPU context check, and repeated loads can benefit from the file cache.
+
+Kevin's CPU reference from December 3, 2026 at 16:51 JST (four threads): **5,618.4 ms load, 142.13 tokens/s prefill, 24.69 tokens/s decode**. GPU performance on this phone has not been measured. Emulator or host GPU results are not vivo evidence.
 
 ## Image overlay
 

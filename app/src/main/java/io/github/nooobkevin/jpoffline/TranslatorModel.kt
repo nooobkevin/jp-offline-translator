@@ -2,6 +2,7 @@ package io.github.nooobkevin.jpoffline
 
 import android.app.Application
 import android.content.ContentResolver
+import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
@@ -26,6 +27,8 @@ import java.util.concurrent.Executors
 
 private const val MODEL_NAME = "Hy-MT3-1.8B-Q4_K_M.gguf"
 private const val BENCHMARK_TEXT = "すみません、駅はどこですか？"
+private const val PREFER_GPU = "prefer_gpu"
+private val arm64 = Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a"
 
 enum class Screen(val label: String) { Text("Text"), Image("Image"), Benchmark("Benchmark") }
 
@@ -42,6 +45,8 @@ internal data class TranslatorState(
     val image: OcrImage? = null,
     val imageTranslations: Map<Int, String> = emptyMap(),
     val benchmark: String = "",
+    val backendPreference: BackendPreference = BackendPreference.CPU,
+    val actualBackend: String? = null,
     val textTarget: Language = Language.Japanese,
     val imageTarget: Language = Language.English,
     val threads: Int = 4,
@@ -50,7 +55,10 @@ internal data class TranslatorState(
 }
 
 class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
-    private val mutable = MutableStateFlow(TranslatorState())
+    private val preferences = app.getSharedPreferences("inference", Context.MODE_PRIVATE)
+    private val mutable = MutableStateFlow(TranslatorState(
+        backendPreference = if (preferences.getBoolean(PREFER_GPU, false)) BackendPreference.GPU else BackendPreference.CPU,
+    ))
     internal val state = mutable.asStateFlow()
     private val executor = Executors.newSingleThreadExecutor()
     private val worker = executor.asCoroutineDispatcher()
@@ -73,6 +81,12 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         } else it.copy(textTarget = language)
     }
     fun threads(count: Int) = update { it.copy(threads = count.coerceIn(1, 8)) }
+    internal fun preferBackend(preference: BackendPreference) {
+        if (mutable.value.busy) return
+        preferences.edit().putBoolean(PREFER_GPU, preference == BackendPreference.GPU).apply()
+        update { it.copy(backendPreference = preference) }
+    }
+
     fun error(message: String) = update { it.copy(status = message) }
 
     private fun modelFile(): File? =
@@ -121,7 +135,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             checkCancelled()
             check(pending.renameTo(File(app.filesDir, MODEL_NAME))) { "Could not save GGUF." }
             engine.close()
-            update { it.copy(model = MODEL_NAME, status = "Model imported.") }
+            update { it.copy(model = MODEL_NAME, actualBackend = null, status = "Model imported.") }
         } finally {
             pending.delete()
         }
@@ -251,18 +265,16 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         val threads = mutable.value.threads
         run("Reloading model for benchmark…") {
             update { it.copy(benchmark = "") }
-            load(reload = true)
+            val backend = load(reload = true).format(arm64)
             update { it.copy(status = "Running Japanese → English benchmark…") }
             val output = ByteArrayOutputStream()
             val stats = engine.translate(TranslationRequest(BENCHMARK_TEXT, Language.English).prompt(BENCHMARK_TEXT), threads) {
                 output.write(it)
             }
-            val arm = Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a"
-            val backend = if (arm) "CPU / KleidiAI (armv8.6-A, i8mm/dotprod)" else "CPU (x86_64)"
             val result = buildString {
                 appendLine("Device: ${Build.MODEL}")
                 appendLine("Backend: $backend")
-                if (!arm) appendLine("x86_64 functional-only; not representative of the vivo phone.")
+                if (!arm64) appendLine("x86_64 functional-only; not representative of the vivo phone.")
                 appendLine("Threads: $threads")
                 appendLine(String.format(Locale.US, "Model load: %.1f ms", stats[0]))
                 appendLine(String.format(Locale.US, "Prefill: %.2f tokens/s", stats[1]))
@@ -273,9 +285,14 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun load(reload: Boolean = false) {
+    private fun load(reload: Boolean = false): BackendStatus {
         val file = checkNotNull(modelFile()) { "No GGUF found. Import the model or use adb push." }
-        engine.load(file.absolutePath, reload)
+        val settings = mutable.value
+        return try {
+            engine.load(file.absolutePath, settings.backendPreference, settings.threads, reload)
+        } finally {
+            update { it.copy(actualBackend = engine.actualBackend?.format(arm64)) }
+        }
     }
 
     private fun checkCancelled() {

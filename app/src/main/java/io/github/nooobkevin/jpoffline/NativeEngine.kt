@@ -5,6 +5,8 @@ import androidx.annotation.Keep
 internal class NativeEngine {
     private var handle = 0L
     @Volatile private var cancelled = false
+    private val backend = BackendSelection()
+    val actualBackend get() = backend.actual
 
     private fun start(): Long {
         if (handle == 0L) {
@@ -26,7 +28,12 @@ internal class NativeEngine {
 
     fun isCancelled(): Boolean = cancelled
 
-    fun load(path: String, reload: Boolean) = load(start(), path.encodeToByteArray(), reload)
+    fun load(path: String, preference: BackendPreference, threads: Int, reload: Boolean): BackendStatus =
+        backend.load(
+            path, preference, reload, ::isCancelled,
+            loadCpu = { load(start(), path.encodeToByteArray(), false, threads) },
+            loadVulkan = { load(start(), path.encodeToByteArray(), true, threads).decodeToString() },
+        )
 
     fun translate(prompt: String, threads: Int, sink: TokenSink): DoubleArray =
         translate(start(), prompt.encodeToByteArray(), threads, sink)
@@ -35,6 +42,7 @@ internal class NativeEngine {
     fun close() {
         if (handle != 0L) destroy(handle)
         handle = 0L
+        backend.clear()
     }
 
     @Keep
@@ -45,6 +53,6 @@ internal class NativeEngine {
     private external fun create(): Long
     private external fun destroy(handle: Long)
     private external fun setCancelled(handle: Long, cancelled: Boolean)
-    private external fun load(handle: Long, path: ByteArray, reload: Boolean)
+    private external fun load(handle: Long, path: ByteArray, gpu: Boolean, threads: Int): ByteArray
     private external fun translate(handle: Long, prompt: ByteArray, threads: Int, sink: TokenSink): DoubleArray
 }

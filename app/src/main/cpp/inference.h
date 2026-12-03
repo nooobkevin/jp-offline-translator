@@ -12,6 +12,8 @@
 
 class Inference {
     using Clock = std::chrono::steady_clock;
+    using Context = std::unique_ptr<llama_context, decltype(&llama_free)>;
+    static constexpr int context_size = 2048;
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model{nullptr, llama_model_free};
     std::string path;
     double load_ms = 0;
@@ -35,6 +37,19 @@ class Inference {
         if (cancelled.load()) throw std::runtime_error("Cancelled.");
     }
 
+    Context make_context(int threads) {
+        auto params = llama_context_default_params();
+        params.n_ctx = context_size;
+        params.n_batch = context_size;
+        params.n_ubatch = 256;
+        params.n_threads = params.n_threads_batch = threads;
+        params.abort_callback = [](void *instance) { return static_cast<Inference *>(instance)->cancelled.load(); };
+        params.abort_callback_data = this;
+        Context context(llama_init_from_model(model.get(), params), llama_free);
+        if (!context) throw std::runtime_error("Could not allocate the translation context.");
+        return context;
+    }
+
 public:
     struct Stats {
         double load_ms;
@@ -46,22 +61,32 @@ public:
     void cancel() { cancelled.store(true); }
     void reset_cancel() { cancelled.store(false); }
 
-    double load(const std::string &new_path, bool reload) {
+    double load(const std::string &new_path, bool reload, ggml_backend_dev_t device = nullptr, int threads = 4) {
         check_cancelled();
         if (model && path == new_path && !reload) return load_ms;
         model.reset();
         const auto start = Clock::now();
         auto params = llama_model_default_params();
-        params.n_gpu_layers = 0;
+        ggml_backend_dev_t devices[] = {device, nullptr};
+        params.devices = devices;
+        params.n_gpu_layers = device ? -1 : 0;
         params.progress_callback = [](float, void *instance) {
             return !static_cast<Inference *>(instance)->cancelled.load();
         };
         params.progress_callback_user_data = this;
         model.reset(llama_model_load_from_file(new_path.c_str(), params));
-        check_cancelled();
-        if (!model) throw std::runtime_error("Could not load GGUF. Check the file and available memory.");
+        const auto model_ms = elapsed(start);
+        try {
+            check_cancelled();
+            if (!model) throw std::runtime_error("Could not load GGUF. Check the file and available memory.");
+            if (device) make_context(threads);
+            check_cancelled();
+        } catch (...) {
+            model.reset();
+            throw;
+        }
         path = new_path;
-        return load_ms = elapsed(start);
+        return load_ms = model_ms;
     }
 
     template <typename Sink>
@@ -75,21 +100,11 @@ public:
         input.insert(input.end(), text.begin(), text.end());
         input.insert(input.end(), suffix.begin(), suffix.end());
 
-        constexpr int context_size = 2048;
         constexpr int max_output = 1024;
         const int budget = std::min(max_output, context_size - static_cast<int>(input.size()));
         if (budget < 64) throw std::runtime_error("Translation prompt is too long.");
 
-        auto params = llama_context_default_params();
-        params.n_ctx = context_size;
-        params.n_batch = context_size;
-        params.n_ubatch = 256;
-        params.n_threads = params.n_threads_batch = threads;
-        params.abort_callback = [](void *instance) { return static_cast<Inference *>(instance)->cancelled.load(); };
-        params.abort_callback_data = this;
-        std::unique_ptr<llama_context, decltype(&llama_free)> context(
-            llama_init_from_model(model.get(), params), llama_free);
-        if (!context) throw std::runtime_error("Could not allocate the translation context.");
+        auto context = make_context(threads);
 
         std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(
             llama_sampler_chain_init(llama_sampler_chain_default_params()), llama_sampler_free);

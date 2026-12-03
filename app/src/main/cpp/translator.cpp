@@ -1,6 +1,9 @@
 #include "inference.h"
 
+#include "ggml-vulkan.h"
+
 #include <android/log.h>
+#include <cstdlib>
 #include <jni.h>
 
 namespace {
@@ -17,20 +20,39 @@ Inference *engine(jlong handle) { return reinterpret_cast<Inference *>(handle); 
 void report(JNIEnv *env, const std::exception &error) {
     if (!env->ExceptionCheck()) env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), error.what());
 }
+
+constexpr int vulkan_device_index = 0;
+
+ggml_backend_dev_t vulkan_device() {
+    static const auto registry = ggml_backend_vk_reg();
+    if (!registry) throw std::runtime_error("Vulkan initialization failed");
+    if (ggml_backend_reg_dev_count(registry) == 0) throw std::runtime_error("No usable Vulkan GPU found");
+    return ggml_backend_reg_dev_get(registry, vulkan_device_index);
+}
 }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_io_github_nooobkevin_jpoffline_NativeEngine_create(JNIEnv *, jobject) {
-    static const bool initialized = [] {
-        llama_log_set([](ggml_log_level level, const char *text, void *) {
-            if (level >= GGML_LOG_LEVEL_WARN && level != GGML_LOG_LEVEL_CONT) {
-                __android_log_write(ANDROID_LOG_WARN, tag, text);
+Java_io_github_nooobkevin_jpoffline_NativeEngine_create(JNIEnv *env, jobject) {
+    try {
+        static const bool initialized = [] {
+            if (setenv("GGML_DISABLE_VULKAN", "1", 1) != 0 ||
+                setenv("GGML_VK_DISABLE_COOPMAT", "1", 1) != 0 ||
+                setenv("GGML_VK_DISABLE_COOPMAT2", "1", 1) != 0) {
+                throw std::runtime_error("Could not configure inference backends.");
             }
-        }, nullptr);
-        llama_backend_init();
-        return true;
-    }();
-    return initialized ? reinterpret_cast<jlong>(new Inference()) : 0;
+            llama_log_set([](ggml_log_level level, const char *text, void *) {
+                if (level >= GGML_LOG_LEVEL_WARN && level != GGML_LOG_LEVEL_CONT) {
+                    __android_log_write(ANDROID_LOG_WARN, tag, text);
+                }
+            }, nullptr);
+            llama_backend_init();
+            return true;
+        }();
+        return initialized ? reinterpret_cast<jlong>(new Inference()) : 0;
+    } catch (const std::exception &error) {
+        report(env, error);
+        return 0;
+    }
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -44,14 +66,24 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_setCancelled(JNIEnv *, jobject,
     else engine(handle)->reset_cancel();
 }
 
-extern "C" JNIEXPORT void JNICALL
+extern "C" JNIEXPORT jbyteArray JNICALL
 Java_io_github_nooobkevin_jpoffline_NativeEngine_load(JNIEnv *env, jobject, jlong handle,
-                                                     jbyteArray path, jboolean reload) {
+                                                     jbyteArray path, jboolean gpu, jint threads) {
     try {
-        const auto ms = engine(handle)->load(bytes(env, path), reload);
+        const auto device = gpu ? vulkan_device() : nullptr;
+        char description[256] = {};
+        if (device) ggml_backend_vk_get_device_description(vulkan_device_index, description, sizeof(description));
+        const std::string name = description;
+        const auto ms = engine(handle)->load(bytes(env, path), true, device, threads);
         __android_log_print(ANDROID_LOG_INFO, tag, "Model ready: load_ms=%.1f", ms);
+        auto result = env->NewByteArray(name.size());
+        if (result && !name.empty()) {
+            env->SetByteArrayRegion(result, 0, name.size(), reinterpret_cast<const jbyte *>(name.data()));
+        }
+        return result;
     } catch (const std::exception &error) {
         report(env, error);
+        return nullptr;
     }
 }
 

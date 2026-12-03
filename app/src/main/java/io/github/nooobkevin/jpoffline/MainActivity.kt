@@ -27,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -122,6 +123,7 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                 }
                 HorizontalDivider()
             }
+            Text("Loaded backend: ${state.actualBackend ?: "No model loaded"}")
             when (state.screen) {
                 Screen.Text, Screen.Image -> {
                     val image = state.screen == Screen.Image
@@ -191,6 +193,18 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                     }
                 }
                 Screen.Benchmark -> {
+                    Text("Preferred backend", style = MaterialTheme.typography.titleMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        BackendPreference.entries.forEach { preference ->
+                            FilterChip(
+                                selected = state.backendPreference == preference,
+                                onClick = { translator.preferBackend(preference) },
+                                enabled = !state.busy,
+                                label = { Text(preference.name) },
+                            )
+                        }
+                    }
+                    Text("Applies at the next translation or benchmark when the model reloads.")
                     Text("Fixed Japanese → English prompt", style = MaterialTheme.typography.titleMedium)
                     Text("The model is reloaded for each run. Load time can benefit from the OS file cache.")
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
