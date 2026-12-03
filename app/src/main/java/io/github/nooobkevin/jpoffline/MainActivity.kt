@@ -6,7 +6,12 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.FrameMetrics
+import android.view.Window
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -58,16 +63,31 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 class MainActivity : ComponentActivity() {
     private val translator by viewModels<TranslatorModel>()
+    private val frames = Window.OnFrameMetricsAvailableListener { _, metrics, dropped ->
+        val deadline = if (Build.VERSION.SDK_INT >= 31) metrics.getMetric(FrameMetrics.DEADLINE) else -1
+        @Suppress("DEPRECATION")
+        val budget = if (deadline > 0) deadline else (1e9 / windowManager.defaultDisplay.refreshRate).toLong()
+        translator.frames.record(
+            metrics.getMetric(FrameMetrics.INTENDED_VSYNC_TIMESTAMP),
+            metrics.getMetric(FrameMetrics.TOTAL_DURATION), budget, dropped,
+        )
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        window.addOnFrameMetricsAvailableListener(frames, Handler(Looper.getMainLooper()))
         if (savedInstanceState == null) acceptShare(intent)
         setContent {
             MaterialTheme {
                 Surface(Modifier.fillMaxSize()) { TranslatorScreen(translator) }
             }
         }
+    }
+
+    override fun onDestroy() {
+        window.removeOnFrameMetricsAvailableListener(frames)
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -148,6 +168,7 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                     )
                 }
             }
+            state.lastFrames?.let { Text(it.label(), style = MaterialTheme.typography.bodySmall) }
             when (state.screen) {
                 Screen.Text, Screen.Image -> {
                     val image = state.screen == Screen.Image
@@ -243,7 +264,9 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                         SelectionContainer { Text(state.benchmark) }
                         OutlinedButton(onClick = {
                             context.getSystemService(ClipboardManager::class.java)
-                                .setPrimaryClip(ClipData.newPlainText("Benchmark results", state.benchmark))
+                                .setPrimaryClip(ClipData.newPlainText(
+                                    "Benchmark results", listOfNotNull(state.benchmark, state.lastFrames?.label()).joinToString("\n"),
+                                ))
                         }) { Text("Copy results") }
                     }
                     if (state.model != null) {

@@ -2,6 +2,7 @@
 
 #include "llama.h"
 #include "cpu-tuning.h"
+#include "load-stages.h"
 
 #include <algorithm>
 #include <atomic>
@@ -33,6 +34,7 @@ class Inference {
     bool prefix_ready = false;
     std::string path;
     double load_ms = 0;
+    LoadStages load_stages;
     std::atomic<bool> cancelled{false};
 
     static double elapsed(Clock::time_point start) {
@@ -89,13 +91,16 @@ public:
         double decode_ms;
         size_t reused_tokens;
         double context_ms;
+        double first_token_ms;
     };
 
     void cancel() { cancelled.store(true); }
     void reset_cancel() { cancelled.store(false); }
     const std::string &cpu_settings() const { return cpu_report; }
+    const LoadStages &load_profile() const { return load_stages; }
 
-    double load(const std::string &new_path, bool reload, ggml_backend_dev_t device = nullptr, int threads = 4) {
+    double load(const std::string &new_path, bool reload, ggml_backend_dev_t device = nullptr, int threads = 4,
+                llama_load_mode load_mode = LLAMA_LOAD_MODE_AUTO, bool extra_cpu_buffers = true) {
         check_cancelled();
         if (model && path == new_path && !reload) return load_ms;
         context.reset();
@@ -110,11 +115,18 @@ public:
         ggml_backend_dev_t devices[] = {device, nullptr};
         params.devices = devices;
         params.n_gpu_layers = device ? -1 : 0;
+        params.load_mode = load_mode;
+        params.use_extra_bufts = extra_cpu_buffers;
         params.progress_callback = [](float, void *instance) {
-            return !static_cast<Inference *>(instance)->cancelled.load();
+            auto &engine = *static_cast<Inference *>(instance);
+            engine.load_stages.weight_progress();
+            return !engine.cancelled.load();
         };
         params.progress_callback_user_data = this;
-        model.reset(llama_model_load_from_file(new_path.c_str(), params));
+        {
+            LoadStages::Measure measure(load_stages);
+            model.reset(llama_model_load_from_file(new_path.c_str(), params));
+        }
         const auto model_ms = elapsed(start);
         try {
             check_cancelled();
@@ -136,6 +148,7 @@ public:
                     int max_output = 1024, const std::string &shared_prefix = {},
                     Sampling sampling = Sampling::Automatic, uint32_t seed = LLAMA_DEFAULT_SEED,
                     CpuTuning tuning = {}) {
+        const auto started = Clock::now();
         check_cancelled();
         if (!model) throw std::runtime_error("No model is loaded.");
         const auto *vocab = llama_model_get_vocab(model.get());
@@ -238,6 +251,7 @@ public:
 
         int decoded = 0;
         double decode_ms = 0;
+        double first_token_ms = -1;
         std::vector<char> piece(256);
         for (int step = 0; step < budget; ++step) {
             check_cancelled();
@@ -248,7 +262,10 @@ public:
                 piece.resize(-size);
                 size = llama_token_to_piece(vocab, token, piece.data(), piece.size(), 0, false);
             }
-            if (size > 0) emit(piece.data(), size);
+            if (size > 0) {
+                if (first_token_ms < 0) first_token_ms = elapsed(started);
+                emit(piece.data(), size);
+            }
             llama_batch_ext_clear(batch.get());
             add_token(token, input.size() + step, true);
             const auto decode_start = Clock::now();
@@ -263,6 +280,6 @@ public:
         const auto setup_ms = std::exchange(context_ms, 0.0);
         return {load_ms, prefilled && prefill_ms > 0 ? prefilled * 1000.0 / prefill_ms : 0.0,
                 decoded && decode_ms > 0 ? decoded * 1000.0 / decode_ms : 0.0, decoded == budget,
-                prefilled, decoded, prefill_ms, decode_ms, reuse, setup_ms};
+                prefilled, decoded, prefill_ms, decode_ms, reuse, setup_ms, first_token_ms};
     }
 };

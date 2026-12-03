@@ -6,6 +6,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Log
@@ -52,6 +54,7 @@ internal data class TranslatorState(
     val backendPreference: BackendPreference = DEFAULT_BACKEND,
     val actualBackend: String? = null,
     val backendSwitching: Boolean = false,
+    val lastFrames: TranslationFrameResult? = null,
     val textTarget: Language = preferredLanguage(null),
     val imageTarget: Language = preferredLanguage(null),
     val threads: Int = 4,
@@ -79,6 +82,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         imageTarget = preferredLanguage(preferences.getString(IMAGE_TARGET, null)),
     ))
     internal val state = mutable.asStateFlow()
+    internal val frames = TranslationFrames()
     private val engine = ResidentInference.engine
     private val operationOwner = Any()
     @Volatile private var operationCancelled = false
@@ -200,7 +204,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             bitmap.recycle()
             return
         }
-        run("Recognizing Japanese text…") { recognizeBitmap(bitmap, autoTranslate = true) }
+        run("Recognizing Japanese text…", measureFrames = true) { recognizeBitmap(bitmap, autoTranslate = true) }
     }
 
     private suspend fun recognizeBitmap(bitmap: Bitmap, autoTranslate: Boolean) {
@@ -251,7 +255,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
 
     internal fun translate(image: Boolean, viewport: ImageRect? = null) {
         val input = mutable.value
-        run("Loading model…") {
+        run("Loading model…", measureFrames = true) {
             if (image && input.hasLineText) {
                 translateLines(checkNotNull(input.image).lines, input.imageTarget, input.threads, input.cpuTuning, viewport)
                 return@run
@@ -266,6 +270,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             display("")
             load()
             val finished = mutableListOf<String>()
+            val throttle = UpdateThrottle()
             var limited = false
             for ((index, chunk) in chunks.withIndex()) {
                 checkCancelled()
@@ -273,7 +278,9 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                 val streamed = ByteArrayOutputStream()
                 val stats = engine.translate(request.prompt(chunk), input.threads, tuning = input.cpuTuning) { bytes ->
                     streamed.write(bytes)
-                    display((finished + streamed.toString(Charsets.UTF_8.name()).trimEnd('\uFFFD')).joinToString("\n\n"))
+                    if (throttle.ready(SystemClock.elapsedRealtime())) {
+                        display((finished + streamed.toString(Charsets.UTF_8.name()).trimEnd('\uFFFD')).joinToString("\n\n"))
+                    }
                 }
                 limited = limited || stats.hitLimit
                 finished.add(streamed.toString(Charsets.UTF_8.name()).trim())
@@ -296,6 +303,15 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         var prefillMs = 0.0
         var decodeMs = 0.0
         var contextMs = 0.0
+        val throttle = UpdateThrottle()
+        fun display() = update {
+            it.copy(
+                imageOutput = completed.values.joinToString("\n"),
+                imageTranslations = completed.toMap(),
+                progress = completed.size.toFloat() / total,
+                status = "Translating: ${completed.size} / $total lines",
+            )
+        }
         update { it.copy(imageOutput = "", imageTranslations = emptyMap(), progress = 0f) }
         var ready = false
         val result = runImageBatches(
@@ -319,16 +335,10 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             },
             publish = { index, text ->
                 completed[index] = text
-                update {
-                    it.copy(
-                        imageOutput = completed.values.joinToString("\n"),
-                        imageTranslations = it.imageTranslations + (index to text),
-                        progress = completed.size.toFloat() / total,
-                        status = "Translating: ${completed.size} / $total lines",
-                    )
-                }
+                if (throttle.ready(SystemClock.elapsedRealtime())) display()
             },
         )
+        display()
         val elapsed = SystemClock.elapsedRealtime() - start
         val loads = engine.completedLoads - loadsBefore
         Log.i("JPTranslator", "Image: wall_ms=$elapsed lines=$total loads=$loads load_ms=${if (loads == 0) 0.0 else loadMs}" +
@@ -345,22 +355,27 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
 
     fun benchmark(reload: Boolean = false) {
         val input = mutable.value
-        run("Preparing model for benchmark…") {
+        run("Preparing model for benchmark…", measureFrames = true) {
             update { it.copy(benchmark = "") }
             val before = engine.completedLoads
             if (reload) engine.close()
             val backend = load().format(arm64)
             update { it.copy(status = "Running Japanese → English benchmark…") }
             val output = ByteArrayOutputStream()
+            val power = app.getSystemService(PowerManager::class.java)
+            val thermalBefore = power.currentThermalStatus
             val stats = engine.translate(TranslationRequest(BENCHMARK_TEXT, Language.English).prompt(BENCHMARK_TEXT),
-                input.threads, tuning = input.cpuTuning) {
+                input.threads, tuning = input.cpuTuning, greedy = true) {
                 output.write(it)
             }
+            val thermalAfter = power.currentThermalStatus
+            val priority = Process.getThreadPriority(Process.myTid())
             val settingsUsed = engine.settingsUsed
             Log.i("JPTranslator", "Benchmark: backend=$backend $settingsUsed load_ms=${stats.loadMs}" +
                 " reloaded=${engine.completedLoads != before} context_ms=${stats.contextMs}" +
                 " prefill_tokens=${stats.prefillTokens} prefill_ms=${stats.prefillMs}" +
-                " decode_tokens=${stats.decodeTokens} decode_ms=${stats.decodeMs}")
+                " decode_tokens=${stats.decodeTokens} decode_ms=${stats.decodeMs} first_token_ms=${stats.firstTokenMs}" +
+                " reused_tokens=${stats.reusedTokens} thermal=$thermalBefore->$thermalAfter worker_nice=$priority sampler=greedy")
             val result = buildString {
                 appendLine("Device: ${Build.MODEL}")
                 appendLine("Backend: $backend")
@@ -372,9 +387,13 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                 appendLine("Used: $settingsUsed")
                 val loadLabel = if (engine.completedLoads == before) "Last model load (already resident)" else "Model load"
                 appendLine(String.format(Locale.US, "$loadLabel: %.1f ms", stats.loadMs))
+                appendLine(engine.loadProfile)
                 appendLine(String.format(Locale.US, "Context setup: %.1f ms", stats.contextMs))
+                appendLine(String.format(Locale.US, "First token (after model load): %.1f ms", stats.firstTokenMs))
                 appendLine(String.format(Locale.US, "Prefill: %.2f tokens/s", stats.prefillRate))
                 appendLine(String.format(Locale.US, "Decode: %.2f tokens/s", stats.decodeRate))
+                appendLine("Tokens: ${stats.prefillTokens} prefill, ${stats.decodeTokens} decode, ${stats.reusedTokens} reused (greedy)")
+                appendLine("Thermal status: $thermalBefore → $thermalAfter; worker nice: $priority")
                 append("Translation: ${output.toString(Charsets.UTF_8.name()).trim()}")
             }
             update { it.copy(benchmark = result, status = "Benchmark complete.") }
@@ -401,10 +420,11 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         update { it.copy(status = "Cancelling…") }
     }
 
-    private fun run(message: String, action: suspend () -> Unit) {
+    private fun run(message: String, measureFrames: Boolean = false, action: suspend () -> Unit) {
         if (mutable.value.busy) return
         operationCancelled = false
-        update { it.copy(busy = true, status = message, progress = null) }
+        update { it.copy(busy = true, status = message, progress = null, lastFrames = if (measureFrames) null else it.lastFrames) }
+        if (measureFrames) frames.begin(System.nanoTime())
         viewModelScope.launch {
             try {
                 withContext(ResidentInference.worker) {
@@ -422,7 +442,14 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             } catch (failure: Exception) {
                 error(if (operationCancelled) "Cancelled." else failure.localizedMessage ?: "Operation failed.")
             } finally {
-                update { it.copy(busy = false, progress = null, backendSwitching = backendChangePending) }
+                val frameResult = if (measureFrames) frames.finish() else null
+                if (frameResult != null) {
+                    Log.i("JPTranslator", "Frames: total=${frameResult.frames} janky=${frameResult.janky} reports_dropped=${frameResult.reportsDropped}")
+                }
+                update {
+                    it.copy(busy = false, progress = null, backendSwitching = backendChangePending,
+                        lastFrames = frameResult ?: it.lastFrames)
+                }
                 if (viewModelScope.isActive) {
                     if (backendChangePending) {
                         applyBackendChange()

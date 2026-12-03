@@ -1,5 +1,6 @@
 package io.github.nooobkevin.jpoffline
 
+import android.os.Process
 import androidx.annotation.Keep
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.sync.Mutex
@@ -17,6 +18,7 @@ internal data class InferenceStats(
     val decodeMs: Double,
     val reusedTokens: Int,
     val contextMs: Double,
+    val firstTokenMs: Double,
 )
 
 internal data class CpuTuning(
@@ -28,7 +30,12 @@ internal data class CpuTuning(
 )
 
 internal object ResidentInference {
-    val worker = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+    val worker = Executors.newSingleThreadExecutor { task ->
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_LESS_FAVORABLE)
+            task.run()
+        }, "JPTranslator-Inference")
+    }.asCoroutineDispatcher()
     val engine = NativeEngine()
     val operations = Mutex()
     private val trim = InferenceTrim()
@@ -67,6 +74,7 @@ internal class NativeEngine {
     var completedLoads = 0
         private set
     val settingsUsed get() = if (handle == 0L) "" else nativeSettings(handle)
+    val loadProfile get() = if (handle == 0L) "" else nativeLoadProfile(handle)
 
     private fun start(): Long {
         if (handle == 0L) {
@@ -103,13 +111,14 @@ internal class NativeEngine {
         cap: Int = 1024,
         prefix: String = "",
         tuning: CpuTuning,
+        greedy: Boolean = false,
         sink: TokenSink,
     ): InferenceStats {
         val stats = translate(start(), prompt.encodeToByteArray(), threads, cap, prefix.encodeToByteArray(),
-            tuning.batchThreads, tuning.microbatch, tuning.residentPool, tuning.bigCores, tuning.flashAuto, sink)
+            tuning.batchThreads, tuning.microbatch, tuning.residentPool, tuning.bigCores, tuning.flashAuto, greedy, sink)
         return InferenceStats(
             stats[0], stats[1], stats[2], stats[3] != 0.0, stats[4].toInt(), stats[5].toInt(),
-            stats[6], stats[7], stats[8].toInt(), stats[9],
+            stats[6], stats[7], stats[8].toInt(), stats[9], stats[10],
         )
     }
 
@@ -129,6 +138,7 @@ internal class NativeEngine {
     private external fun destroy(handle: Long)
     private external fun setCancelled(handle: Long, cancelled: Boolean)
     private external fun nativeSettings(handle: Long): String
+    private external fun nativeLoadProfile(handle: Long): String
     private external fun load(handle: Long, path: ByteArray, gpu: Boolean, threads: Int): ByteArray
     private external fun translate(
         handle: Long,
@@ -141,6 +151,7 @@ internal class NativeEngine {
         residentPool: Boolean,
         bigCores: Boolean,
         flashAuto: Boolean,
+        greedy: Boolean,
         sink: TokenSink,
     ): DoubleArray
 }

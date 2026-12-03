@@ -1,0 +1,43 @@
+#include "inference.h"
+
+#include <iostream>
+
+int main(int argc, char **argv) {
+    if (argc != 4) return 2;
+    const std::string mode = argv[2];
+    if (mode != "mmap" && mode != "none") return 2;
+    const std::string extra = argv[3];
+    if (extra != "repack" && extra != "plain") return 2;
+    llama_log_set([](ggml_log_level, const char *text, void *) {
+        LoadStages::observe(text);
+        observe_cpu_context(text);
+        if (std::strstr(text, "KV buffer size") || std::strstr(text, "compute buffer size")) std::cerr << text;
+    }, nullptr);
+    llama_backend_init();
+    int status = 0;
+    try {
+        Inference engine;
+        const auto load = engine.load(argv[1], true, nullptr, 4,
+            mode == "mmap" ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE, extra == "repack");
+        const auto &stages = engine.load_profile();
+        std::cout << "load\t" << stages.load_mode << '\t' << extra << '\t' << load << '\t'
+                  << stages.metadata_ms << '\t' << stages.map_setup_ms << '\t' << stages.weights_ms
+                  << '\t' << stages.mapped_mib << '\t' << stages.repacked_mib << '\n';
+        for (int run = 1; run <= 2; ++run) {
+            const auto stats = engine.translate(
+                "Translate the following text into English. Note that you should only output the translated result"
+                " without any additional explanation:\n\nすみません、駅はどこですか？",
+                4, [](const char *, int) {}, 128, {}, Inference::Sampling::Greedy,
+                LLAMA_DEFAULT_SEED, {4, 256, true, false, true});
+            std::cout << "request\t" << run << '\t' << stats.context_ms << '\t' << stats.first_token_ms
+                      << '\t' << stats.prefill_tokens << '\t' << stats.prefill_ms << '\t' << stats.decode_tokens
+                      << '\t' << stats.decode_ms << '\t' << stats.decode_per_second << '\n';
+            if (stats.hit_limit || stats.decode_tokens == 0) status = 1;
+        }
+    } catch (const std::exception &) {
+        std::cerr << "Load probe failed.\n";
+        status = 1;
+    }
+    llama_backend_free();
+    return status;
+}

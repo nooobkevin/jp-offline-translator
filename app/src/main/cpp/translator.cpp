@@ -42,6 +42,7 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_create(JNIEnv *env, jobject) {
             }
             llama_log_set([](ggml_log_level level, const char *text, void *) {
                 observe_cpu_context(text);
+                LoadStages::observe(text);
                 if (level == GGML_LOG_LEVEL_INFO && std::strncmp(text, "kleidiai: ", 10) == 0) {
                     __android_log_write(ANDROID_LOG_INFO, tag, text);
                 }
@@ -79,7 +80,12 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_load(JNIEnv *env, jobject, jlon
         if (device) ggml_backend_vk_get_device_description(vulkan_device_index, description, sizeof(description));
         const std::string name = description;
         const auto ms = engine(handle)->load(bytes(env, path), true, device, threads);
-        __android_log_print(ANDROID_LOG_INFO, tag, "Model ready: load_ms=%.1f", ms);
+        const auto &stages = engine(handle)->load_profile();
+        __android_log_print(ANDROID_LOG_INFO, tag,
+            "Model ready: load_ms=%.1f open_metadata_ms=%.1f mmap_buffer_setup_ms=%.1f weight_load_repack_ms=%.1f"
+            " load_mode=%s mapped_mib=%.2f repacked_mib=%.2f warmup_ms=0 (disabled)",
+            ms, stages.metadata_ms, stages.map_setup_ms, stages.weights_ms,
+            stages.load_mode, stages.mapped_mib, stages.repacked_mib);
         auto result = env->NewByteArray(name.size());
         if (result && !name.empty()) {
             env->SetByteArrayRegion(result, 0, name.size(), reinterpret_cast<const jbyte *>(name.data()));
@@ -101,7 +107,7 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_translate(JNIEnv *env, jobject,
                                                           jbyteArray prompt, jint threads, jint cap,
                                                           jbyteArray prefix, jint batch_threads, jint microbatch,
                                                           jboolean resident_pool, jboolean big_cores,
-                                                          jboolean flash_auto, jobject sink) {
+                                                          jboolean flash_auto, jboolean greedy, jobject sink) {
     try {
         const auto method = env->GetMethodID(env->GetObjectClass(sink), "onBytes", "([B)V");
         if (!method) return nullptr;
@@ -112,12 +118,13 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_translate(JNIEnv *env, jobject,
             env->CallVoidMethod(sink, method, array);
             env->DeleteLocalRef(array);
             if (env->ExceptionCheck()) throw std::runtime_error("Could not stream token.");
-        }, cap, bytes(env, prefix), Inference::Sampling::Automatic, LLAMA_DEFAULT_SEED,
+        }, cap, bytes(env, prefix), greedy ? Inference::Sampling::Greedy : Inference::Sampling::Automatic, LLAMA_DEFAULT_SEED,
             {batch_threads, microbatch, resident_pool != 0, big_cores != 0, flash_auto != 0});
         const jdouble values[] = {stats.load_ms, stats.prefill_per_second, stats.decode_per_second,
                                   stats.hit_limit ? 1.0 : 0.0,
                                   static_cast<double>(stats.prefill_tokens), static_cast<double>(stats.decode_tokens),
-                                  stats.prefill_ms, stats.decode_ms, static_cast<double>(stats.reused_tokens), stats.context_ms};
+                                  stats.prefill_ms, stats.decode_ms, static_cast<double>(stats.reused_tokens), stats.context_ms,
+                                  stats.first_token_ms};
         const auto count = sizeof(values) / sizeof(*values);
         auto result = env->NewDoubleArray(count);
         if (result) env->SetDoubleArrayRegion(result, 0, count, values);
@@ -126,4 +133,16 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_translate(JNIEnv *env, jobject,
         report(env, error);
         return nullptr;
     }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_io_github_nooobkevin_jpoffline_NativeEngine_nativeLoadProfile(JNIEnv *env, jobject, jlong handle) {
+    const auto &stages = engine(handle)->load_profile();
+    char profile[384];
+    std::snprintf(profile, sizeof(profile),
+        "Open + metadata: %.1f ms\nMapping + buffer setup: %.1f ms\nWeight load + repack: %.1f ms\n"
+        "Load mode: %s; mapped %.2f MiB; repacked %.2f MiB\nWarmup: 0 ms (disabled)",
+        stages.metadata_ms, stages.map_setup_ms, stages.weights_ms,
+        stages.load_mode, stages.mapped_mib, stages.repacked_mib);
+    return env->NewStringUTF(profile);
 }
