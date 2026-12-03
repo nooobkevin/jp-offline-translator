@@ -6,10 +6,34 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InferenceSettingsTest {
-    @Test fun cpuIsDefaultAndGpuRequiresOptIn() {
-        assertEquals(BackendPreference.CPU, preferredBackend())
-        assertEquals(BackendPreference.CPU, preferredBackend(false))
-        assertEquals(BackendPreference.GPU, preferredBackend(true))
+    private class FakePreferences(private val values: MutableMap<String, Any>) : BackendPreferences {
+        override fun read(key: String) = values[key] as String?
+        override fun update(key: String, value: String, removeKey: String) {
+            values.remove(removeKey)
+            values[key] = value
+        }
+    }
+
+    @Test fun freshInstallDefaultsToCpu() {
+        val values = mutableMapOf<String, Any>()
+        assertEquals(BackendPreference.CPU, migrateBackendPreference(FakePreferences(values)))
+        assertEquals("CPU", values[BACKEND_PREF_V2])
+    }
+
+    @Test fun upgradeDiscardsLegacyGpuPreference() {
+        val values = mutableMapOf<String, Any>(LEGACY_BACKEND_PREF to true)
+        assertEquals(BackendPreference.CPU, migrateBackendPreference(FakePreferences(values)))
+        assertFalse(values.containsKey(LEGACY_BACKEND_PREF))
+    }
+
+    @Test fun explicitBackendChoicesSurviveRestart() {
+        val values = mutableMapOf<String, Any>()
+        val preferences = FakePreferences(values)
+        migrateBackendPreference(preferences)
+        for (choice in listOf(BackendPreference.GPU, BackendPreference.CPU)) {
+            saveBackendPreference(preferences, choice)
+            assertEquals(choice, migrateBackendPreference(FakePreferences(values.toMutableMap())))
+        }
     }
 
     @Test fun bothTabsUseSimplifiedChineseUnlessAValidPreferenceWasSaved() {

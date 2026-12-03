@@ -40,6 +40,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -120,7 +121,7 @@ private fun TranslatorScreen(translator: TranslatorModel) {
             }
         }
         HorizontalDivider()
-        val scroll = rememberScrollState()
+        val scroll = key(state.screen) { rememberScrollState() }
         LaunchedEffect(state.image?.bitmap) {
             if (state.image != null && state.screen == Screen.Image) scroll.scrollTo(0)
         }
@@ -137,7 +138,16 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                 }
                 HorizontalDivider()
             }
-            Text("Backend: ${state.actualBackend ?: "No model loaded"}")
+            Text("Backend: ${state.backendLabel}")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                BackendPreference.entries.forEach { preference ->
+                    FilterChip(
+                        selected = state.backendPreference == preference,
+                        onClick = { translator.preferBackend(preference) },
+                        label = { Text(if (preference == BackendPreference.GPU) "GPU (experimental)" else "CPU") },
+                    )
+                }
+            }
             when (state.screen) {
                 Screen.Text, Screen.Image -> {
                     val image = state.screen == Screen.Image
@@ -200,17 +210,6 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                     }
                 }
                 Screen.Benchmark -> {
-                    Text("Preferred backend", style = MaterialTheme.typography.titleMedium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        BackendPreference.entries.forEach { preference ->
-                            FilterChip(
-                                selected = state.backendPreference == preference,
-                                onClick = { translator.preferBackend(preference) },
-                                enabled = !state.busy,
-                                label = { Text(if (preference == BackendPreference.GPU) "GPU (experimental)" else "CPU") },
-                            )
-                        }
-                    }
                     Text("CPU settings apply on the next CPU run. Reload releases the model, not Android’s file cache.")
                     Text("Fixed Japanese → English prompt", style = MaterialTheme.typography.titleMedium)
                     Text("The model stays loaded unless Android reclaims memory. Benchmarks report the most recent model load.")

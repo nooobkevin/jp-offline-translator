@@ -2,8 +2,22 @@ package io.github.nooobkevin.jpoffline
 
 internal enum class BackendPreference { CPU, GPU }
 
-internal fun preferredBackend(savedGpu: Boolean = false): BackendPreference =
-    if (savedGpu) BackendPreference.GPU else BackendPreference.CPU
+internal const val BACKEND_PREF_V2 = "backend_pref_v2"
+internal const val LEGACY_BACKEND_PREF = "prefer_gpu"
+
+internal interface BackendPreferences {
+    fun read(key: String): String?
+    fun update(key: String, value: String, removeKey: String)
+}
+
+internal fun migrateBackendPreference(preferences: BackendPreferences): BackendPreference {
+    val saved = preferences.read(BACKEND_PREF_V2)
+    if (saved == null) saveBackendPreference(preferences, BackendPreference.CPU)
+    return BackendPreference.entries.firstOrNull { it.name == saved } ?: BackendPreference.CPU
+}
+
+internal fun saveBackendPreference(preferences: BackendPreferences, preference: BackendPreference) =
+    preferences.update(BACKEND_PREF_V2, preference.name, LEGACY_BACKEND_PREF)
 
 internal sealed interface BackendStatus {
     data class Cpu(val fallbackReason: String? = null) : BackendStatus

@@ -18,6 +18,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
@@ -29,7 +30,6 @@ import java.util.Locale
 
 private const val MODEL_NAME = "Hy-MT3-1.8B-Q4_K_M.gguf"
 private const val BENCHMARK_TEXT = "すみません、駅はどこですか？"
-private const val PREFER_GPU = "prefer_gpu"
 private const val TEXT_TARGET = "text_target"
 private const val IMAGE_TARGET = "image_target"
 private val arm64 = Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a"
@@ -49,20 +49,32 @@ internal data class TranslatorState(
     val image: OcrImage? = null,
     val imageTranslations: Map<Int, String> = emptyMap(),
     val benchmark: String = "",
-    val backendPreference: BackendPreference = preferredBackend(),
+    val backendPreference: BackendPreference = BackendPreference.CPU,
     val actualBackend: String? = null,
+    val backendSwitching: Boolean = false,
     val textTarget: Language = preferredLanguage(null),
     val imageTarget: Language = preferredLanguage(null),
     val threads: Int = 4,
     val cpuTuning: CpuTuning = CpuTuning(),
 ) {
     val hasLineText get() = image?.text == ocrText && ocrText.isNotBlank()
+    val backendLabel get() = when {
+        backendSwitching -> "Switching to ${backendPreference.name}…"
+        actualBackend != null -> actualBackend
+        else -> "${backendPreference.name} selected (no model loaded)"
+    }
 }
 
 class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
     private val preferences = app.getSharedPreferences("inference", Context.MODE_PRIVATE)
+    private val backendPreferences = object : BackendPreferences {
+        override fun read(key: String): String? = preferences.getString(key, null)
+        override fun update(key: String, value: String, removeKey: String) {
+            preferences.edit().remove(removeKey).putString(key, value).apply()
+        }
+    }
     private val mutable = MutableStateFlow(TranslatorState(
-        backendPreference = preferredBackend(preferences.getBoolean(PREFER_GPU, false)),
+        backendPreference = migrateBackendPreference(backendPreferences),
         textTarget = preferredLanguage(preferences.getString(TEXT_TARGET, null)),
         imageTarget = preferredLanguage(preferences.getString(IMAGE_TARGET, null)),
     ))
@@ -71,6 +83,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
     private val operationOwner = Any()
     @Volatile private var operationCancelled = false
     private var deferredImage: Uri? = null
+    private var backendChangePending = false
 
     init { refresh() }
 
@@ -93,9 +106,24 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
     internal fun tuneCpu(change: (CpuTuning) -> CpuTuning) =
         update { if (it.busy) it else it.copy(cpuTuning = change(it.cpuTuning)) }
     internal fun preferBackend(preference: BackendPreference) {
-        if (mutable.value.busy) return
-        preferences.edit().putBoolean(PREFER_GPU, preference == BackendPreference.GPU).apply()
-        update { it.copy(backendPreference = preference) }
+        if (mutable.value.backendPreference == preference) return
+        saveBackendPreference(backendPreferences, preference)
+        update { it.copy(backendPreference = preference, backendSwitching = true) }
+        backendChangePending = true
+        if (mutable.value.busy) cancel() else applyBackendChange()
+    }
+
+    private fun applyBackendChange() {
+        backendChangePending = false
+        run("Switching backend…") {
+            engine.close()
+            update { it.copy(actualBackend = null) }
+            if (modelFile() != null) {
+                update { it.copy(status = "Loading model…") }
+                load()
+            }
+            update { it.copy(status = "") }
+        }
     }
 
     fun error(message: String) = update { it.copy(status = message) }
@@ -394,10 +422,14 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             } catch (failure: Exception) {
                 error(if (operationCancelled) "Cancelled." else failure.localizedMessage ?: "Operation failed.")
             } finally {
-                update { it.copy(busy = false, progress = null) }
-                deferredImage?.let {
-                    deferredImage = null
-                    recognize(it)
+                update { it.copy(busy = false, progress = null, backendSwitching = backendChangePending) }
+                if (viewModelScope.isActive) {
+                    if (backendChangePending) {
+                        applyBackendChange()
+                    } else deferredImage?.let {
+                        deferredImage = null
+                        recognize(it)
+                    }
                 }
             }
         }
