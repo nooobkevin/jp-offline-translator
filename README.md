@@ -1,6 +1,6 @@
 # JP Offline Translator
 
-A personal offline Japanese translator for the vivo X200 Pro mini (Dimensity 9400, Android 15). Pick an image, take a photo using the system camera, or share an image from another app. Edit the Japanese text recognized by bundled ML Kit, then translate it with Tencent Hy-MT3 into English, Traditional Chinese, or Simplified Chinese.
+A personal offline Japanese translator for the vivo X200 Pro mini (Dimensity 9400, Android 15). Capture Japanese text with the in-app viewfinder, pick an image, or share one from another app. Bundled ML Kit reads the text, and Tencent Hy-MT3 translates it into English, Traditional Chinese, or Simplified Chinese.
 
 Both **Text** and **Image** default to Simplified Chinese and remember their target separately. The **Text** screen also translates into Japanese. A request like `How do I say 'where is the station' politely in Japanese?` extracts the phrase and uses Tencent's polite-style translation prompt. This is a translator, not a general chatbot. Other inputs are treated as literal text to translate into the selected language.
 
@@ -57,13 +57,15 @@ Kevin's December 3, 2026 Vulkan-build benchmark on this phone: **GPU** 1,168.4 m
 
 ## Image overlay
 
-Tap **Translate** on the Image tab to replace each recognized line as its translation finishes. **Original** and **Translation** keep the same pan and zoom. At fit scale, small receipt lines may still need zooming to read, but the app draws their translations instead of hiding them or adding ellipses. Tap a translated line to read the full original and translation. The **Translated text** panel lists completed lines in reading order, with **Select all** and **Copy all**; it also includes text without usable overlay geometry.
+On the **Image** tab, open **Camera** and select **Capture & translate**. The app asks for camera permission only when you open the viewfinder. It processes the still in memory and starts OCR and translation automatically if the GGUF is present. If camera access is denied or unavailable, use **Pick image** or share a photo, then tap **Translate**. Live OCR is not used.
+
+The overlay replaces each recognized line as its translation finishes. **Original** and **Translation** keep the same pan and zoom. Zoom to read small text at fit scale. Tap a translated line to highlight it and open a sheet with both languages and **Copy translation**. The **Translated text** panel lists completed lines in reading order, with **Select all** and **Copy all**; it also includes text without usable overlay geometry.
 
 ML Kit and the preview use the same upright, downsampled bitmap. The app clips line boxes to the image and trims intersecting boxes; text is sized from each box's image-space height and condensed horizontally when needed. The text, sampled border color, and image zoom together. Ink color follows the sampled background luminance. Line boxes are axis-aligned, so heavily skewed photos can be less precise.
 
 The image translator sends bounded batches with every source line numbered, plus nearby OCR lines as context where available. It prioritizes the part of the image in the preview when you tap **Translate**, and shows each completed line at its original position. A batch with invalid numbering, a wrong line count, or truncated output is retried in isolation. If numbering is intact, only lines with changed numbers are retried. It reuses shared instruction tokens from the KV cache when possible, skips standalone numeric/price/ID/date/symbol rows, and translates repeated text only once. A small offline glossary supplies guidance for recognized retail terms and brands; trailing currency amounts are restored verbatim. Check translations of names, addresses, and receipt labels against the original; line checks cannot detect every mistranslation.
 
-The completion status reports line count and elapsed time from tapping Translate, excluding OCR and any pause before tapping. `adb logcat -s JPTranslator` records image timing, load count, prefill/decode tokens and times, cached tokens, and fallback requests for device comparisons.
+The completion status reports line count and elapsed translation time; it does not include OCR. `adb logcat -s JPTranslator` records OCR and inference timings, load count, prefill/decode tokens and times, cached tokens, and fallback requests without logging recognized or translated text.
 
 Editing the recognized text switches to plain-text translation because arbitrary edits cannot reliably be mapped back to image regions. Restore the original OCR text to re-enable the overlay.
 

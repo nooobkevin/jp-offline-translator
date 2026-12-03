@@ -1,5 +1,7 @@
 package io.github.nooobkevin.jpoffline
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.graphics.Bitmap
 import android.graphics.Paint
 import android.graphics.RectF
@@ -14,15 +16,18 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -37,8 +42,10 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
@@ -47,6 +54,7 @@ import androidx.core.graphics.withSave
 import kotlin.math.abs
 
 @Composable
+@OptIn(ExperimentalMaterial3Api::class)
 internal fun ImageOverlay(
     image: OcrImage,
     translations: Map<Int, String>,
@@ -58,7 +66,11 @@ internal fun ImageOverlay(
         var selected by remember { mutableStateOf<Int?>(null) }
         val showOverlay = translated && enabled
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(selected = !showOverlay, onClick = { translated = false }, label = { Text("Original") })
+            FilterChip(
+                selected = !showOverlay,
+                onClick = { translated = false; selected = null },
+                label = { Text("Original") },
+            )
             FilterChip(
                 selected = showOverlay,
                 onClick = { translated = true },
@@ -77,27 +89,39 @@ internal fun ImageOverlay(
                 translations[box.index]?.let { OverlayLabel(box, it, color) }
             } else emptyList()
         }
-        OverlayPreview(image.bitmap, labels, showOverlay, onViewport) { selected = it }
-        val index = selected
-        if (index != null && showOverlay) translations[index]?.let { translation ->
-            AlertDialog(
-                onDismissRequest = { selected = null },
-                title = { Text("Line translation") },
-                text = {
+        val selection = activeOverlaySelection(selected, showOverlay, labels.map { it.box })
+        LaunchedEffect(selected, selection) {
+            if (selection == null) selected = null
+        }
+        OverlayPreview(image.bitmap, labels, showOverlay, selection, onViewport) { selected = it }
+        if (selection != null) translations[selection.index]?.let { translation ->
+            val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
+            ModalBottomSheet(onDismissRequest = { selected = null }) {
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("Line translation", style = MaterialTheme.typography.titleLarge)
                     SelectionContainer {
                         Column(
-                            Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
+                            Modifier.fillMaxWidth().heightIn(max = 240.dp).verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text("Original", style = MaterialTheme.typography.labelLarge)
-                            Text(image.lines[index].text)
+                            Text(image.lines[selection.index].text)
                             Text("Translation", style = MaterialTheme.typography.labelLarge)
                             Text(translation)
                         }
                     }
-                },
-                confirmButton = { TextButton(onClick = { selected = null }) { Text("Close") } },
-            )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = {
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Line translation", translation))
+                            selected = null
+                        }) { Text("Copy translation") }
+                        TextButton(onClick = { selected = null }) { Text("Close") }
+                    }
+                }
+            }
         }
     }
 }
@@ -109,6 +133,7 @@ private fun OverlayPreview(
     bitmap: Bitmap,
     labels: List<OverlayLabel>,
     showOverlay: Boolean,
+    selection: OverlayLineBox?,
     onViewport: (ImageRect?) -> Unit,
     onTap: (Int) -> Unit,
 ) {
@@ -136,6 +161,7 @@ private fun OverlayPreview(
         val fit = fitImage(bitmap.imageSize, view, zoom)
         hitOverlayLine(labels.map { it.box }, fit, ImagePoint(pan.x, pan.y), ImagePoint(tap.x, tap.y))?.let(onTap)
     }
+    val selectionColor = MaterialTheme.colorScheme.primary.toArgb()
     Box(
         Modifier.fillMaxWidth().height(340.dp).clipToBounds()
             .background(MaterialTheme.colorScheme.surfaceVariant)
@@ -159,6 +185,10 @@ private fun OverlayPreview(
                 val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
                 val background = Paint()
                 val overlays = labels.map(::prepareOverlay)
+                val selectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = selectionColor
+                    style = Paint.Style.STROKE
+                }
                 onDrawBehind {
                     val fit = fitImage(bitmap.imageSize, view, zoom)
                     val canvas = drawContext.canvas.nativeCanvas
@@ -180,6 +210,10 @@ private fun OverlayPreview(
                                     overlay.ink,
                                 )
                             }
+                        }
+                        selection?.bounds?.let { (left, top, right, bottom) ->
+                            selectionPaint.strokeWidth = 2.dp.toPx() / fit.scale
+                            drawRect(left, top, right, bottom, selectionPaint)
                         }
                     }
                 }

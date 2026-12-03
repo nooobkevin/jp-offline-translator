@@ -145,4 +145,13 @@ class OverlayGeometryTest {
         assertEquals(black, contrastInk(result))
         assertEquals(0xffffffff.toInt(), contrastInk(0xff263048.toInt()))
     }
+
+    @Test
+    fun activeSelectionTracksTranslatedOverlayAndClearsOnOriginalView() {
+        val boxes = listOf(OverlayLineBox(2, ImageRect(10f, 10f, 90f, 30f)))
+        assertEquals(boxes.single(), activeOverlaySelection(2, translated = true, boxes))
+        assertNull(activeOverlaySelection(2, translated = false, boxes))
+        assertNull(activeOverlaySelection(1, translated = true, boxes))
+        assertNull(activeOverlaySelection(null, translated = true, boxes))
+    }
 }

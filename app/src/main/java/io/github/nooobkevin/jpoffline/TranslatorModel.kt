@@ -3,6 +3,7 @@ package io.github.nooobkevin.jpoffline
 import android.app.Application
 import android.content.ContentResolver
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
@@ -162,40 +163,61 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             return
         }
         run("Recognizing Japanese text…") {
-            update { it.copy(image = null, ocrText = "", imageOutput = "", imageTranslations = emptyMap()) }
-            val bitmap = decodeOcrBitmap(app.contentResolver, uri)
-            checkCancelled()
-            update { it.copy(image = OcrImage(bitmap, emptyList())) }
-            val recognizer = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
-            try {
-                val result = recognizer.process(InputImage.fromBitmap(bitmap, 0)).await()
-                checkCancelled()
-                val lines = orderOcrLines(result.textBlocks.flatMap { it.lines }.map { line ->
-                    val box = line.boundingBox
-                    val bounds = box?.let {
-                        ImageRect(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat())
-                    }
-                    val corners = line.cornerPoints.orEmpty().map { ImagePoint(it.x.toFloat(), it.y.toFloat()) }
-                    OcrLine(
-                        line.text,
-                        box?.left ?: corners.minOfOrNull { it.x.toInt() } ?: 0,
-                        box?.top ?: corners.minOfOrNull { it.y.toInt() } ?: 0,
-                        box?.bottom ?: corners.maxOfOrNull { it.y.toInt() } ?: 0,
-                        overlayRegion(bounds, corners),
-                    )
-                })
-                val recognized = OcrImage(bitmap, lines)
-                update {
-                    it.copy(
-                        image = recognized,
-                        ocrText = recognized.text,
-                        status = if (recognized.text.isEmpty()) "No Japanese text found."
-                        else "OCR ready. Translate for the overlay, or edit the text for plain translation.",
-                    )
-                }
-            } finally {
-                recognizer.close()
+            recognizeBitmap(decodeOcrBitmap(app.contentResolver, uri), autoTranslate = false)
+        }
+    }
+
+    internal fun recognizeCapture(bitmap: Bitmap) {
+        if (mutable.value.busy) {
+            bitmap.recycle()
+            return
+        }
+        run("Recognizing Japanese text…") { recognizeBitmap(bitmap, autoTranslate = true) }
+    }
+
+    private suspend fun recognizeBitmap(bitmap: Bitmap, autoTranslate: Boolean) {
+        update { it.copy(image = OcrImage(bitmap, emptyList()), ocrText = "", imageOutput = "", imageTranslations = emptyMap()) }
+        checkCancelled()
+        val start = SystemClock.elapsedRealtime()
+        val recognizer = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
+        val result = try {
+            recognizer.process(InputImage.fromBitmap(bitmap, 0)).await()
+        } finally {
+            recognizer.close()
+        }
+        checkCancelled()
+        val lines = orderOcrLines(result.textBlocks.flatMap { it.lines }.map { line ->
+            val box = line.boundingBox
+            val bounds = box?.let {
+                ImageRect(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat())
             }
+            val corners = line.cornerPoints.orEmpty().map { ImagePoint(it.x.toFloat(), it.y.toFloat()) }
+            OcrLine(
+                line.text,
+                box?.left ?: corners.minOfOrNull { it.x.toInt() } ?: 0,
+                box?.top ?: corners.minOfOrNull { it.y.toInt() } ?: 0,
+                box?.bottom ?: corners.maxOfOrNull { it.y.toInt() } ?: 0,
+                overlayRegion(bounds, corners),
+            )
+        })
+        val recognized = OcrImage(bitmap, lines)
+        val hasModel = modelFile() != null
+        Log.i("JPTranslator", "OCR: wall_ms=${SystemClock.elapsedRealtime() - start} lines=${lines.size}")
+        update {
+            it.copy(
+                image = recognized,
+                ocrText = recognized.text,
+                status = when {
+                    recognized.text.isBlank() -> "No Japanese text found."
+                    autoTranslate && !hasModel -> "OCR ready. Import the GGUF, then tap Translate."
+                    autoTranslate -> "Translating captured text…"
+                    else -> "OCR ready. Translate for the overlay, or edit the text for plain translation."
+                },
+            )
+        }
+        if (autoTranslate && hasModel && recognized.text.isNotBlank()) {
+            val input = mutable.value
+            translateLines(lines, input.imageTarget, input.threads, input.cpuTuning, viewport = null)
         }
     }
 

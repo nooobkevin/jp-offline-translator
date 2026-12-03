@@ -1,9 +1,10 @@
 package io.github.nooobkevin.jpoffline
 
-import android.content.ActivityNotFoundException
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -37,10 +38,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -50,13 +51,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
-import androidx.core.content.FileProvider
+import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.File
 
 class MainActivity : ComponentActivity() {
     private val translator by viewModels<TranslatorModel>()
@@ -91,21 +88,30 @@ private fun TranslatorScreen(translator: TranslatorModel) {
     val state by translator.state.collectAsStateWithLifecycle()
     var imageViewport by remember(state.image?.bitmap) { mutableStateOf<ImageRect?>(null) }
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) {
         it?.let(translator::recognize)
     }
     val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
         it?.let(translator::importModel)
     }
-    var pendingCamera by rememberSaveable { mutableStateOf<String?>(null) }
-    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
-        if (success) pendingCamera?.let { translator.recognize(Uri.parse(it)) }
-        pendingCamera = null
+    var cameraOpen by rememberSaveable { mutableStateOf(false) }
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted && state.screen == Screen.Image && !state.busy) cameraOpen = true
+        if (!granted) translator.error("Camera permission was denied. You can still pick an image.")
     }
 
     Column(Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(horizontal = 16.dp)) {
         Text("JP Offline Translator", style = MaterialTheme.typography.headlineSmall)
+        if (cameraOpen && state.screen == Screen.Image && !state.busy) {
+            CameraCapture(onClose = { cameraOpen = false }) {
+                cameraOpen = false
+                translator.recognizeCapture(it)
+            }
+            return@Column
+        }
+        LaunchedEffect(state.screen, state.busy) {
+            if (state.screen != Screen.Image || state.busy) cameraOpen = false
+        }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Screen.entries.forEach { screen ->
                 if (state.screen == screen) OutlinedButton(onClick = { translator.select(screen) }) {
@@ -115,6 +121,9 @@ private fun TranslatorScreen(translator: TranslatorModel) {
         }
         HorizontalDivider()
         val scroll = rememberScrollState()
+        LaunchedEffect(state.image?.bitmap) {
+            if (state.image != null && state.screen == Screen.Image) scroll.scrollTo(0)
+        }
         Column(
             Modifier.weight(1f).verticalScroll(scroll).padding(vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -143,26 +152,21 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                             OutlinedButton(
                                 enabled = !state.busy,
                                 onClick = {
-                                    scope.launch {
-                                        try {
-                                            val uri = withContext(Dispatchers.IO) {
-                                                val directory = File(context.cacheDir, "camera")
-                                                directory.mkdirs()
-                                                FileProvider.getUriForFile(
-                                                    context,
-                                                    "${context.packageName}.camera",
-                                                    File(directory, "capture.jpg"),
-                                                )
-                                            }
-                                            pendingCamera = uri.toString()
-                                            camera.launch(uri)
-                                        } catch (_: ActivityNotFoundException) {
-                                            pendingCamera = null
-                                            translator.error("No system camera app is available.")
-                                        }
+                                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                                        PackageManager.PERMISSION_GRANTED
+                                    ) {
+                                        cameraOpen = true
+                                    } else {
+                                        cameraPermission.launch(Manifest.permission.CAMERA)
                                     }
                                 },
-                            ) { Text("Take photo") }
+                            ) { Text("Camera") }
+                        }
+                        state.image?.let { preview ->
+                            ImageOverlay(preview, state.imageTranslations, enabled = state.hasLineText) { imageViewport = it }
+                            if (!state.hasLineText && state.ocrText.isNotBlank()) {
+                                Text("Edited OCR text translates as plain text; the image regions are unchanged.")
+                            }
                         }
                         Text("You can also share an image to this app from another app.")
                     } else {
@@ -185,12 +189,6 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                         enabled = state.model != null && !state.busy && (if (image) state.ocrText else state.source).isNotBlank(),
                         onClick = { translator.translate(image, imageViewport) },
                     ) { Text("Translate") }
-                    if (image) state.image?.let { preview ->
-                        if (!state.hasLineText && state.ocrText.isNotBlank()) {
-                            Text("Edited OCR text translates as plain text; the image regions are unchanged.")
-                        }
-                        ImageOverlay(preview, state.imageTranslations, enabled = state.hasLineText) { imageViewport = it }
-                    }
                     val output = if (image) state.imageOutput else state.output
                     if (output.isNotEmpty()) {
                         if (image) {

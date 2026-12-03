@@ -121,6 +121,9 @@ internal fun fitImage(bitmap: ImageSize, viewport: ImageSize, zoom: Float = 1f):
 
 internal data class OverlayLineBox(val index: Int, val bounds: ImageRect)
 
+internal fun activeOverlaySelection(index: Int?, translated: Boolean, boxes: List<OverlayLineBox>): OverlayLineBox? =
+    if (translated && index != null) boxes.firstOrNull { it.index == index } else null
+
 internal fun layoutLineBoxes(regions: List<ImageQuad?>, image: ImageSize): List<OverlayLineBox> {
     val imageBounds = ImageRect(0f, 0f, image.width, image.height)
     val boxes = regions.mapIndexedNotNull { index, region ->
