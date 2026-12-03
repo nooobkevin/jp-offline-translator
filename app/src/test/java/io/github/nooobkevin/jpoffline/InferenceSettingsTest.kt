@@ -14,15 +14,15 @@ class InferenceSettingsTest {
         }
     }
 
-    @Test fun freshInstallDefaultsToCpu() {
+    @Test fun freshInstallUsesConfiguredDefault() {
         val values = mutableMapOf<String, Any>()
-        assertEquals(BackendPreference.CPU, migrateBackendPreference(FakePreferences(values)))
-        assertEquals("CPU", values[BACKEND_PREF_V2])
+        assertEquals(DEFAULT_BACKEND, migrateBackendPreference(FakePreferences(values)))
+        assertEquals(DEFAULT_BACKEND.name, values[BACKEND_PREF_V2])
     }
 
     @Test fun upgradeDiscardsLegacyGpuPreference() {
         val values = mutableMapOf<String, Any>(LEGACY_BACKEND_PREF to true)
-        assertEquals(BackendPreference.CPU, migrateBackendPreference(FakePreferences(values)))
+        assertEquals(DEFAULT_BACKEND, migrateBackendPreference(FakePreferences(values)))
         assertFalse(values.containsKey(LEGACY_BACKEND_PREF))
     }
 

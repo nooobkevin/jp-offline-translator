@@ -49,7 +49,7 @@ internal data class TranslatorState(
     val image: OcrImage? = null,
     val imageTranslations: Map<Int, String> = emptyMap(),
     val benchmark: String = "",
-    val backendPreference: BackendPreference = BackendPreference.CPU,
+    val backendPreference: BackendPreference = DEFAULT_BACKEND,
     val actualBackend: String? = null,
     val backendSwitching: Boolean = false,
     val textTarget: Language = preferredLanguage(null),

@@ -23,19 +23,21 @@ class BackendSwitcherTest {
         preferences.edit().remove(BACKEND_PREF_V2).putBoolean(LEGACY_BACKEND_PREF, true).commit()
         try {
             ActivityScenario.launch(MainActivity::class.java).use {
-                compose.onNodeWithText("CPU").assertIsSelected().assertIsDisplayed()
-                compose.onNodeWithText("Backend: CPU selected (no model loaded)").assertIsDisplayed()
+                val alternate = if (DEFAULT_BACKEND == BackendPreference.CPU) BackendPreference.GPU else BackendPreference.CPU
+                fun label(choice: BackendPreference) = if (choice == BackendPreference.CPU) "CPU" else "GPU (experimental)"
+                compose.onNodeWithText(label(DEFAULT_BACKEND)).assertIsSelected().assertIsDisplayed()
+                compose.onNodeWithText("Backend: ${DEFAULT_BACKEND.name} selected (no model loaded)").assertIsDisplayed()
                 assertFalse(preferences.contains(LEGACY_BACKEND_PREF))
-                compose.onNodeWithText("GPU (experimental)").assertIsDisplayed().performClick()
-                compose.onNodeWithText("GPU (experimental)").assertIsSelected()
-                compose.onNodeWithText("Backend: GPU selected (no model loaded)").assertIsDisplayed()
-                assertEquals("GPU", preferences.getString(BACKEND_PREF_V2, null))
+                compose.onNodeWithText(label(alternate)).assertIsDisplayed().performClick()
+                compose.onNodeWithText(label(alternate)).assertIsSelected()
+                compose.onNodeWithText("Backend: ${alternate.name} selected (no model loaded)").assertIsDisplayed()
+                assertEquals(alternate.name, preferences.getString(BACKEND_PREF_V2, null))
 
                 compose.onNodeWithText("Image").performClick()
-                compose.onNodeWithText("GPU (experimental)").assertIsDisplayed().assertIsSelected()
-                compose.onNodeWithText("CPU").assertIsDisplayed().performClick()
-                compose.onNodeWithText("Backend: CPU selected (no model loaded)").assertIsDisplayed()
-                assertEquals("CPU", preferences.getString(BACKEND_PREF_V2, null))
+                compose.onNodeWithText(label(alternate)).assertIsDisplayed().assertIsSelected()
+                compose.onNodeWithText(label(DEFAULT_BACKEND)).assertIsDisplayed().performClick()
+                compose.onNodeWithText("Backend: ${DEFAULT_BACKEND.name} selected (no model loaded)").assertIsDisplayed()
+                assertEquals(DEFAULT_BACKEND.name, preferences.getString(BACKEND_PREF_V2, null))
             }
         } finally {
             val editor = preferences.edit().remove(BACKEND_PREF_V2).remove(LEGACY_BACKEND_PREF)
