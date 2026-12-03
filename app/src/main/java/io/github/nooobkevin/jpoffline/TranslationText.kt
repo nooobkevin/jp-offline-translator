@@ -7,6 +7,9 @@ enum class Language(val label: String, val chineseName: String? = null) {
     Japanese("Japanese"),
 }
 
+internal fun preferredLanguage(saved: String?): Language =
+    Language.entries.firstOrNull { it.name == saved } ?: Language.SimplifiedChinese
+
 data class TranslationRequest(val text: String, val target: Language, val polite: Boolean = false) {
     fun prompt(chunk: String): String = when {
         target.chineseName != null && polite ->

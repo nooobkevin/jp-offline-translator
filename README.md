@@ -2,7 +2,7 @@
 
 A personal offline Japanese translator for the vivo X200 Pro mini (Dimensity 9400, Android 15). Pick an image, take a photo using the system camera, or share an image from another app. Edit the Japanese text recognized by bundled ML Kit, then translate it with Tencent Hy-MT3 into English, Traditional Chinese, or Simplified Chinese.
 
-The **Text** screen also translates into Japanese. A request like `How do I say 'where is the station' politely in Japanese?` extracts the phrase and uses Tencent's polite-style translation prompt. This is a translator, not a general chatbot. Other inputs are treated as literal text to translate into the selected language.
+Both **Text** and **Image** default to Simplified Chinese and remember their target separately. The **Text** screen also translates into Japanese. A request like `How do I say 'where is the station' politely in Japanese?` extracts the phrase and uses Tencent's polite-style translation prompt. This is a translator, not a general chatbot. Other inputs are treated as literal text to translate into the selected language.
 
 ## Build and install
 
@@ -39,14 +39,14 @@ adb push Hy-MT3-1.8B-Q4_K_M.gguf /sdcard/Android/data/io.github.nooobkevin.jpoff
 ## Inference and benchmark
 
 - Plain text uses the Chinese Default Translation and Style templates for Traditional and Simplified Chinese, and the English templates for other targets, from the [Tencent model card](https://huggingface.co/tencent/Hy-MT3-1.8B) and [GGUF README](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF). Plain text samples at temperature 0.7, top-p 0.6, top-k 20. The image overlay uses greedy decoding with language-specific instructions to make the output format more repeatable. Both use a repeat penalty of 1.05.
-- A background worker streams output and supports cancellation during loading and decoding. The model and its 2,048-token context stay resident in the app process, including between screens and benchmarks. Changing the backend or explicitly replacing the GGUF needs a new load. Long text splits at sentence or word boundaries when possible.
+- A background worker streams output and supports cancellation during loading and decoding. The model and its 2,048-token context stay resident between operations until Android requests a memory trim, the backend changes, or the GGUF is replaced. A memory trim waits for an active operation to finish before releasing native state. Long text splits at sentence or word boundaries when possible.
 - **Benchmark** reports the most recent load time, whether the model was already resident, prefill and decode throughput, device, backend, and thread count. **Copy results** copies these values and the translated sentence. The default is four threads because higher counts can hurt performance on MT6991 ([llama.cpp #21763](https://github.com/ggml-org/llama.cpp/issues/21763)).
-- On the vivo `V2419A`, GPU is the default unless the user has saved a preference. CPU remains the default elsewhere. The ARM CPU path retains its fixed ARMv8.6-A KleidiAI configuration with SVE and SVE2 disabled ([llama.cpp #29884](https://github.com/ggml-org/llama.cpp/issues/29884)).
+- CPU is the default on every device. Vulkan is experimental and opt-in. The ARM CPU path retains its fixed ARMv8.6-A KleidiAI configuration with SVE and SVE2 disabled ([llama.cpp #29884](https://github.com/ggml-org/llama.cpp/issues/29884)).
 - Phrase extraction handles simple English requests, not arbitrary instructions or conversation.
 
 ### Compare CPU and Vulkan on the vivo
 
-In **Benchmark → Preferred backend**, select **CPU** or **GPU**. The app saves the choice, and the next translation or benchmark reloads the model if the choice changed. No app restart is needed. If Vulkan finds no usable GPU or fails to initialize or load the model/context, the app automatically loads on CPU. **Loaded backend** and the benchmark's **Backend** line show what actually ran: the Vulkan device name on success, or CPU with the Vulkan failure reason on fallback.
+In **Benchmark → Preferred backend**, select **CPU** or **GPU (experimental)**. The app saves the choice, and the next translation or benchmark reloads the model if the choice changed. No app restart is needed. If Vulkan finds no usable GPU or fails to initialize or load the model/context, the app automatically loads on CPU. The backend label and the benchmark's **Backend** line show what ran: the Vulkan device name on success, or CPU with the Vulkan failure reason on fallback.
 
 Android disables cooperative matrices before Vulkan initializes (`GGML_VK_DISABLE_COOPMAT=1` and `GGML_VK_DISABLE_COOPMAT2=1`) because of the Mali-G925 risk tracked in [llama.cpp #30006](https://github.com/ggml-org/llama.cpp/issues/30006). No OpenCL or NPU backend is included.
 
@@ -60,7 +60,7 @@ Tap **Translate** on the Image tab to replace each recognized line as its transl
 
 ML Kit and the preview use the same upright, downsampled bitmap. The app clips line boxes to the image and trims intersecting boxes; text is sized from each box's image-space height and condensed horizontally when needed. The text, sampled border color, and image zoom together. Ink color follows the sampled background luminance. Line boxes are axis-aligned, so heavily skewed photos can be less precise.
 
-The image translator sends bounded batches with line breaks and numbered checkpoints. It prioritizes the part of the image in the preview when you tap Translate, and shows each completed line at its original position. A batch that fails the line count, checkpoint, numeric, or output-limit checks is retried in isolation, without rerunning other batches. It reuses the shared instruction tokens from the KV cache, skips standalone numeric/price/ID/date/symbol rows, and translates repeated text only once. Recognized trailing currency amounts are restored verbatim. Check translations of names, addresses, and receipt labels against the original; line checks cannot detect every mistranslation.
+The image translator sends bounded batches with every source line numbered, plus nearby OCR lines as context where available. It prioritizes the part of the image in the preview when you tap **Translate**, and shows each completed line at its original position. A batch with invalid numbering, a wrong line count, or truncated output is retried in isolation. If numbering is intact, only lines with changed numbers are retried. It reuses shared instruction tokens from the KV cache when possible, skips standalone numeric/price/ID/date/symbol rows, and translates repeated text only once. A small offline glossary supplies guidance for recognized retail terms and brands; trailing currency amounts are restored verbatim. Check translations of names, addresses, and receipt labels against the original; line checks cannot detect every mistranslation.
 
 The completion status reports line count and elapsed time from tapping Translate, excluding OCR and any pause before tapping. `adb logcat -s JPTranslator` records image timing, load count, prefill/decode tokens and times, cached tokens, and fallback requests for device comparisons.
 
@@ -75,6 +75,8 @@ GGUF_PATH=/path/to/Hy-MT3-1.8B-Q4_K_M.gguf bash tools/host-smoke/run.sh
 ```
 
 The smoke test compiles the app's `TranslationText.kt` directly and uses its native `Inference` implementation at four threads. It checks four sample translations, including that Japanese → Traditional Chinese produces Han with no kana. Outputs can vary with sampling; host tok/s are not vivo measurements. Set `HOST_SMOKE_BUILD_DIR` to reuse a native build directory across runs. If the GGUF path is unset or missing, the script skips before building anything. Android CI runs unit tests and the offline manifest check without downloading a model.
+
+The optional private image regression requires local Tesseract with `jpn` and `eng` models. Set `JP_FIXTURES_DIR` to a directory **outside** this repo, set `GGUF_PATH`, and run `./tools/host-smoke/run-regression.sh`. It skips when `JP_FIXTURES_DIR` is unset. Raw OCR stays in the sibling orchestration workspace's `evidence-overnight` directory, and the report contains only anonymized IDs and aggregate metrics. Host OCR is not Android ML Kit.
 
 ## NPU status
 

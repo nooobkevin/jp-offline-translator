@@ -55,6 +55,8 @@ class Inference {
     }
 
 public:
+    enum class Sampling { Automatic, Greedy, Card };
+
     struct Stats {
         double load_ms;
         double prefill_per_second;
@@ -105,7 +107,8 @@ public:
 
     template <typename Sink>
     Stats translate(const std::string &prompt, int threads, Sink emit,
-                    int max_output = 1024, const std::string &shared_prefix = {}) {
+                    int max_output = 1024, const std::string &shared_prefix = {},
+                    Sampling sampling = Sampling::Automatic, uint32_t seed = LLAMA_DEFAULT_SEED) {
         check_cancelled();
         if (!model) throw std::runtime_error("No model is loaded.");
         const auto *vocab = llama_model_get_vocab(model.get());
@@ -141,11 +144,11 @@ public:
         std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(
             llama_sampler_chain_init(llama_sampler_chain_default_params()), llama_sampler_free);
         llama_sampler_chain_add(sampler.get(), llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, 1.05f, 0, 0));
-        if (shared_prefix.empty()) {
+        if (sampling == Sampling::Card || (sampling == Sampling::Automatic && shared_prefix.empty())) {
             llama_sampler_chain_add(sampler.get(), llama_sampler_init_top_k(20));
             llama_sampler_chain_add(sampler.get(), llama_sampler_init_top_p(0.6f, 1));
             llama_sampler_chain_add(sampler.get(), llama_sampler_init_temp(0.7f));
-            llama_sampler_chain_add(sampler.get(), llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+            llama_sampler_chain_add(sampler.get(), llama_sampler_init_dist(seed));
         } else {
             llama_sampler_chain_add(sampler.get(), llama_sampler_init_greedy());
         }
@@ -194,8 +197,8 @@ public:
         }
         prefix_ready = true;
         const auto prefilled = input.size() - reuse;
-        return {load_ms, prefilled * 1000.0 / prefill_ms,
-                decoded ? decoded * 1000.0 / decode_ms : 0.0, decoded == budget,
+        return {load_ms, prefilled && prefill_ms > 0 ? prefilled * 1000.0 / prefill_ms : 0.0,
+                decoded && decode_ms > 0 ? decoded * 1000.0 / decode_ms : 0.0, decoded == budget,
                 prefilled, decoded, prefill_ms, decode_ms, reuse};
     }
 };

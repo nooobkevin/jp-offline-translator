@@ -128,7 +128,7 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                 }
                 HorizontalDivider()
             }
-            Text("Loaded backend: ${state.actualBackend ?: "No model loaded"}")
+            Text("Backend: ${state.actualBackend ?: "No model loaded"}")
             when (state.screen) {
                 Screen.Text, Screen.Image -> {
                     val image = state.screen == Screen.Image
@@ -209,13 +209,13 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                                 selected = state.backendPreference == preference,
                                 onClick = { translator.preferBackend(preference) },
                                 enabled = !state.busy,
-                                label = { Text(preference.name) },
+                                label = { Text(if (preference == BackendPreference.GPU) "GPU (experimental)" else "CPU") },
                             )
                         }
                     }
                     Text("Changes apply at the next translation or benchmark.")
                     Text("Fixed Japanese → English prompt", style = MaterialTheme.typography.titleMedium)
-                    Text("The model stays loaded. Benchmarks report the most recent model load.")
+                    Text("The model stays loaded unless Android reclaims memory. Benchmarks report the most recent model load.")
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             enabled = !state.busy && state.threads > 1,

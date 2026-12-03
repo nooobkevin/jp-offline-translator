@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -28,8 +29,9 @@ import java.util.Locale
 private const val MODEL_NAME = "Hy-MT3-1.8B-Q4_K_M.gguf"
 private const val BENCHMARK_TEXT = "すみません、駅はどこですか？"
 private const val PREFER_GPU = "prefer_gpu"
+private const val TEXT_TARGET = "text_target"
+private const val IMAGE_TARGET = "image_target"
 private val arm64 = Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a"
-private val defaultGpu = arm64 && Build.MODEL.equals("V2419A", ignoreCase = true)
 
 enum class Screen(val label: String) { Text("Text"), Image("Image"), Benchmark("Benchmark") }
 
@@ -46,10 +48,10 @@ internal data class TranslatorState(
     val image: OcrImage? = null,
     val imageTranslations: Map<Int, String> = emptyMap(),
     val benchmark: String = "",
-    val backendPreference: BackendPreference = BackendPreference.CPU,
+    val backendPreference: BackendPreference = preferredBackend(),
     val actualBackend: String? = null,
-    val textTarget: Language = Language.Japanese,
-    val imageTarget: Language = Language.English,
+    val textTarget: Language = preferredLanguage(null),
+    val imageTarget: Language = preferredLanguage(null),
     val threads: Int = 4,
 ) {
     val hasLineText get() = image?.text == ocrText && ocrText.isNotBlank()
@@ -58,7 +60,9 @@ internal data class TranslatorState(
 class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
     private val preferences = app.getSharedPreferences("inference", Context.MODE_PRIVATE)
     private val mutable = MutableStateFlow(TranslatorState(
-        backendPreference = if (preferences.getBoolean(PREFER_GPU, defaultGpu)) BackendPreference.GPU else BackendPreference.CPU,
+        backendPreference = preferredBackend(preferences.getBoolean(PREFER_GPU, false)),
+        textTarget = preferredLanguage(preferences.getString(TEXT_TARGET, null)),
+        imageTarget = preferredLanguage(preferences.getString(IMAGE_TARGET, null)),
     ))
     internal val state = mutable.asStateFlow()
     private val engine = ResidentInference.engine
@@ -75,11 +79,13 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
     fun ocrText(text: String) = update {
         if (text == it.ocrText) it else it.copy(ocrText = text, imageOutput = "", imageTranslations = emptyMap())
     }
-    fun target(language: Language, image: Boolean) = update {
-        if (image) {
-            if (language == it.imageTarget) it
+    fun target(language: Language, image: Boolean) {
+        preferences.edit().putString(if (image) IMAGE_TARGET else TEXT_TARGET, language.name).apply()
+        update {
+            if (!image) it.copy(textTarget = language)
+            else if (language == it.imageTarget) it
             else it.copy(imageTarget = language, imageOutput = "", imageTranslations = emptyMap())
-        } else it.copy(textTarget = language)
+        }
     }
     fun threads(count: Int) = update { it.copy(threads = count.coerceIn(1, 8)) }
     internal fun preferBackend(preference: BackendPreference) {
@@ -272,11 +278,13 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         val loads = engine.completedLoads - loadsBefore
         Log.i("JPTranslator", "Image: wall_ms=$elapsed lines=$total loads=$loads load_ms=${if (loads == 0) 0.0 else loadMs}" +
             " prefill_tokens=$prefillTokens prefill_ms=$prefillMs decode_tokens=$decodeTokens decode_ms=$decodeMs" +
-            " reused_tokens=$reusedTokens fallback_batches=${result.fallbackBatches} retries=${result.fallbackRequests}")
+            " reused_tokens=$reusedTokens fallback_batches=${result.fallbackBatches} retries=${result.fallbackRequests}" +
+            " kept_original_chunks=${result.keptOriginal}")
         val duration = String.format(Locale.US, "%.2f s", elapsed / 1000.0)
         update {
-            it.copy(status = "$total / $total lines in $duration." +
-                if (result.limited) " Output limit reached; some original text was kept." else "")
+            val warning = if (result.keptOriginal > 0) " Some unverified text was kept in Japanese."
+                else if (result.limited) " Output limit reached." else ""
+            it.copy(status = "$total / $total lines in $duration.$warning")
         }
     }
 
@@ -333,12 +341,15 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 withContext(ResidentInference.worker) {
-                    ResidentInference.begin(operationOwner) { operationCancelled }
-                    try {
-                        checkCancelled()
-                        action()
-                    } finally {
-                        ResidentInference.end()
+                    ResidentInference.operations.withLock {
+                        ResidentInference.begin(operationOwner) { operationCancelled }
+                        try {
+                            checkCancelled()
+                            action()
+                        } finally {
+                            ResidentInference.end()
+                            update { it.copy(actualBackend = engine.actualBackend?.format(arm64)) }
+                        }
                     }
                 }
             } catch (failure: Exception) {

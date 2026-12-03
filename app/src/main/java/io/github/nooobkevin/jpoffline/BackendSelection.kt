@@ -2,6 +2,9 @@ package io.github.nooobkevin.jpoffline
 
 internal enum class BackendPreference { CPU, GPU }
 
+internal fun preferredBackend(savedGpu: Boolean = false): BackendPreference =
+    if (savedGpu) BackendPreference.GPU else BackendPreference.CPU
+
 internal sealed interface BackendStatus {
     data class Cpu(val fallbackReason: String? = null) : BackendStatus
     data class Vulkan(val deviceName: String) : BackendStatus

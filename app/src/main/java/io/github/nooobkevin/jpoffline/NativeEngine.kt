@@ -2,7 +2,9 @@ package io.github.nooobkevin.jpoffline
 
 import androidx.annotation.Keep
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.sync.Mutex
 import java.util.concurrent.Executors
+import kotlin.coroutines.EmptyCoroutineContext
 
 internal data class InferenceStats(
     val loadMs: Double,
@@ -19,16 +21,28 @@ internal data class InferenceStats(
 internal object ResidentInference {
     val worker = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
     val engine = NativeEngine()
+    val operations = Mutex()
+    private val trim = InferenceTrim()
     private var active: Any? = null
 
     @Synchronized
     fun begin(owner: Any, isCancelled: () -> Boolean) {
+        trim.begin()
         active = owner
         engine.cancel(isCancelled())
     }
 
     @Synchronized
-    fun end() { active = null }
+    fun end() {
+        active = null
+        if (trim.end()) engine.close()
+    }
+
+    fun requestTrim() {
+        worker.dispatch(EmptyCoroutineContext, Runnable {
+            if (trim.request()) engine.close()
+        })
+    }
 
     @Synchronized
     fun cancel(owner: Any) {
