@@ -29,7 +29,7 @@ private const val BENCHMARK_TEXT = "すみません、駅はどこですか？"
 
 enum class Screen(val label: String) { Text("Text"), Image("Image"), Benchmark("Benchmark") }
 
-data class TranslatorState(
+internal data class TranslatorState(
     val screen: Screen = Screen.Text,
     val model: String? = null,
     val busy: Boolean = false,
@@ -39,15 +39,19 @@ data class TranslatorState(
     val ocrText: String = "",
     val output: String = "",
     val imageOutput: String = "",
+    val image: OcrImage? = null,
+    val imageTranslations: Map<Int, String> = emptyMap(),
     val benchmark: String = "",
     val textTarget: Language = Language.Japanese,
     val imageTarget: Language = Language.English,
     val threads: Int = 4,
-)
+) {
+    val hasBlockText get() = image?.text == ocrText && ocrText.isNotBlank()
+}
 
 class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
     private val mutable = MutableStateFlow(TranslatorState())
-    val state = mutable.asStateFlow()
+    internal val state = mutable.asStateFlow()
     private val executor = Executors.newSingleThreadExecutor()
     private val worker = executor.asCoroutineDispatcher()
     private val engine = NativeEngine()
@@ -59,9 +63,14 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
 
     fun select(screen: Screen) = update { it.copy(screen = screen) }
     fun source(text: String) = update { it.copy(source = text) }
-    fun ocrText(text: String) = update { it.copy(ocrText = text) }
+    fun ocrText(text: String) = update {
+        if (text == it.ocrText) it else it.copy(ocrText = text, imageOutput = "", imageTranslations = emptyMap())
+    }
     fun target(language: Language, image: Boolean) = update {
-        if (image) it.copy(imageTarget = language) else it.copy(textTarget = language)
+        if (image) {
+            if (language == it.imageTarget) it
+            else it.copy(imageTarget = language, imageOutput = "", imageTranslations = emptyMap())
+        } else it.copy(textTarget = language)
     }
     fun threads(count: Int) = update { it.copy(threads = count.coerceIn(1, 8)) }
     fun error(message: String) = update { it.copy(status = message) }
@@ -129,19 +138,35 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             return
         }
         run("Recognizing Japanese text…") {
+            update { it.copy(image = null, ocrText = "", imageOutput = "", imageTranslations = emptyMap()) }
+            val bitmap = decodeOcrBitmap(app.contentResolver, uri)
+            checkCancelled()
+            update { it.copy(image = OcrImage(bitmap, emptyList())) }
             val recognizer = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
             try {
-                val result = recognizer.process(InputImage.fromFilePath(app, uri)).await()
+                val result = recognizer.process(InputImage.fromBitmap(bitmap, 0)).await()
                 checkCancelled()
-                val text = joinOcrBlocks(result.textBlocks.map {
-                    val box = it.boundingBox
-                    OcrBlock(it.text, box?.left ?: 0, box?.top ?: 0, box?.bottom ?: 0)
+                val blocks = orderOcrBlocks(result.textBlocks.map { block ->
+                    val box = block.boundingBox
+                    val bounds = box?.let {
+                        ImageRect(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat())
+                    }
+                    val corners = block.cornerPoints.orEmpty().map { ImagePoint(it.x.toFloat(), it.y.toFloat()) }
+                    OcrBlock(
+                        block.text,
+                        box?.left ?: corners.minOfOrNull { it.x.toInt() } ?: 0,
+                        box?.top ?: corners.minOfOrNull { it.y.toInt() } ?: 0,
+                        box?.bottom ?: corners.maxOfOrNull { it.y.toInt() } ?: 0,
+                        overlayRegion(bounds, corners),
+                    )
                 })
+                val recognized = OcrImage(bitmap, blocks)
                 update {
                     it.copy(
-                        ocrText = text,
-                        imageOutput = "",
-                        status = if (text.isEmpty()) "No Japanese text found." else "OCR ready. Edit the text or tap Translate.",
+                        image = recognized,
+                        ocrText = recognized.text,
+                        status = if (recognized.text.isEmpty()) "No Japanese text found."
+                        else "OCR ready. Translate for the overlay, or edit the text for plain translation.",
                     )
                 }
             } finally {
@@ -153,6 +178,10 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
     fun translate(image: Boolean) {
         val input = mutable.value
         run("Loading model…") {
+            if (image && input.hasBlockText) {
+                translateBlocks(checkNotNull(input.image).blocks, input.imageTarget, input.threads)
+                return@run
+            }
             val request = if (image) TranslationRequest(input.ocrText, input.imageTarget)
             else textRequest(input.source, input.textTarget)
             val chunks = translationChunks(request.text)
@@ -177,6 +206,44 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                 display(finished.joinToString("\n\n"))
             }
             update { it.copy(status = if (limited) "Output limit reached; some text may be missing." else "Done.") }
+        }
+    }
+
+    private fun translateBlocks(blocks: List<OcrBlock>, target: Language, threads: Int) {
+        val jobs = planImageTranslation(blocks, target).toList()
+        val total = jobs.size
+        val completed = mutableListOf<String>()
+        var limited = false
+        update { it.copy(imageOutput = "", imageTranslations = emptyMap(), progress = 0f) }
+        if (jobs.any { it.prompts.isNotEmpty() }) {
+            update { it.copy(status = "Loading model… 0 / $total blocks") }
+            load()
+        }
+        for (job in jobs) {
+            checkCancelled()
+            update { it.copy(status = "Translating: ${completed.size} / $total blocks") }
+            val output = if (job.prompts.isEmpty()) job.original else job.prompts.joinToString("\n") { prompt ->
+                checkCancelled()
+                val bytes = ByteArrayOutputStream()
+                val stats = engine.translate(prompt, threads) { bytes.write(it) }
+                checkCancelled()
+                limited = limited || stats[3] != 0.0
+                bytes.toString(Charsets.UTF_8.name()).trim()
+            }.trim()
+            completed += output.ifEmpty { job.original }
+            update {
+                it.copy(
+                    imageOutput = completed.joinToString("\n\n"),
+                    imageTranslations = if (job.prompts.isEmpty() || output.isEmpty()) it.imageTranslations
+                    else it.imageTranslations + (job.index to output),
+                    progress = completed.size.toFloat() / total,
+                    status = "Translating: ${completed.size} / $total blocks",
+                )
+            }
+        }
+        update {
+            it.copy(status = if (limited) "$total / $total blocks. Output limit reached; some text may be missing."
+            else "Done. $total / $total blocks.")
         }
     }
 

@@ -42,25 +42,6 @@ fun textRequest(text: String, selected: Language): TranslationRequest {
     )
 }
 
-data class OcrBlock(val text: String, val left: Int, val top: Int, val bottom: Int)
-
-fun joinOcrBlocks(blocks: List<OcrBlock>): String {
-    val ordered = blocks.filter { it.text.isNotBlank() }.sortedWith(compareBy(OcrBlock::top, OcrBlock::left))
-    val rows = mutableListOf<MutableList<OcrBlock>>()
-    ordered.forEach { block ->
-        val row = rows.lastOrNull()
-        val anchor = row?.first()
-        if (anchor != null && block.top < anchor.bottom &&
-            (anchor.bottom - block.top) * 2 >= minOf(anchor.bottom - anchor.top, block.bottom - block.top)
-        ) {
-            row.add(block)
-        } else {
-            rows.add(mutableListOf(block))
-        }
-    }
-    return rows.flatMap { it.sortedBy(OcrBlock::left) }.joinToString("\n\n") { it.text.trim() }
-}
-
 fun translationChunks(text: String, byteLimit: Int = 768): List<String> {
     require(byteLimit >= 4)
     return buildList {

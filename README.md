@@ -40,7 +40,15 @@ adb push Hy-MT3-1.8B-Q4_K_M.gguf /sdcard/Android/data/io.github.nooobkevin.jpoff
 - A background worker streams output and supports cancellation during loading and decoding. It keeps the model loaded and creates a fresh 2,048-token context per paragraph or chunk. Long paragraphs split at sentence or word boundaries when possible, and the app warns when generation reaches its output limit.
 - **Benchmark** reloads the model and reports load time (which may benefit from the OS file cache), prefill and decode throughput, device, backend, and thread count. **Copy results** copies these values and the translated sentence. The default is four threads because higher counts can hurt performance on MT6991 ([llama.cpp #21763](https://github.com/ggml-org/llama.cpp/issues/21763)).
 - CPU only. The ARM build uses a single fixed ARMv8.6-A KleidiAI configuration, with SVE and SVE2 disabled ([llama.cpp #29884](https://github.com/ggml-org/llama.cpp/issues/29884)). No Vulkan or OpenCL.
-- OCR ordering assumes horizontal text; edit the recognized blocks before translating if the layout or reading order is wrong. Image previews and OCR boxes are not included. Phrase extraction handles simple English requests, not arbitrary instructions or conversation.
+- Phrase extraction handles simple English requests, not arbitrary instructions or conversation.
+
+## Image overlay
+
+Tap **Translate** on the Image tab to replace each recognized region as its translation finishes. Switch between **Original** and **Translation** without losing the current zoom or pan. Pinch to zoom and drag to pan when zoomed. Small regions may need zooming before there is room for readable text. The selectable **Plain-text translation** below the image includes the full result even when a label is ellipsized or a block has no usable geometry.
+
+The app samples large photos and applies EXIF orientation once before passing the same upright bitmap to ML Kit and the preview. The preview fits that bitmap with letterboxing and maps the OCR corners through the same zoom and pan. It uses ML Kit blocks rather than lines to preserve sentence context and reduce model calls. Blocks translate independently in horizontal reading order, usually with one prompt each (long blocks are chunked), so a model cannot shorten the list by merging blocks. Blocks containing only numbers, punctuation, and whitespace are kept as-is; Latin text is not assumed to be in the target language.
+
+Block progress and **Cancel** are available during translation, and completed blocks remain visible after cancellation. Editing the combined OCR text switches to plain-text translation because arbitrary edits cannot reliably be assigned back to image regions. Restore the original text to re-enable the overlay.
 
 ## Host model smoke test
 

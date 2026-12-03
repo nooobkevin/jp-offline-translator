@@ -178,9 +178,15 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                         enabled = state.model != null && !state.busy && (if (image) state.ocrText else state.source).isNotBlank(),
                         onClick = { translator.translate(image) },
                     ) { Text("Translate") }
+                    if (image) state.image?.let { preview ->
+                        if (!state.hasBlockText && state.ocrText.isNotBlank()) {
+                            Text("Edited OCR text translates as plain text; the image regions are unchanged.")
+                        }
+                        ImageOverlay(preview, state.imageTranslations, enabled = state.hasBlockText)
+                    }
                     val output = if (image) state.imageOutput else state.output
                     if (output.isNotEmpty()) {
-                        Text("Translation", style = MaterialTheme.typography.titleMedium)
+                        Text(if (image) "Plain-text translation" else "Translation", style = MaterialTheme.typography.titleMedium)
                         SelectionContainer { Text(output) }
                     }
                 }
