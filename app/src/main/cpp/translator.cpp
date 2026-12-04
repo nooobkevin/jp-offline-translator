@@ -100,8 +100,8 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_load(JNIEnv *env, jobject, jlon
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_io_github_nooobkevin_jpoffline_NativeEngine_nativeSettings(JNIEnv *env, jobject, jlong handle) {
-    return env->NewStringUTF(engine(handle)->cpu_settings().c_str());
+Java_io_github_nooobkevin_jpoffline_NativeEngine_nativeSettings(JNIEnv *env, jobject, jlong handle, jboolean parallel) {
+    return env->NewStringUTF(engine(handle)->cpu_settings(parallel).c_str());
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -186,18 +186,19 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_nativePrepareLines(JNIEnv *env,
 
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_nooobkevin_jpoffline_NativeEngine_nativeDiscardLines(JNIEnv *, jobject, jlong handle) {
-    engine(handle)->discard_line_prefix();
+    engine(handle)->release_lines();
 }
 
 extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_io_github_nooobkevin_jpoffline_NativeEngine_nativeTranslateLines(JNIEnv *env, jobject, jlong handle,
         jobjectArray bodies, jbyteArray prefix, jintArray caps, jint threads, jint batch_threads,
-        jint microbatch, jboolean big_cores, jboolean flash_auto, jboolean copy_prefix, jobject sink) {
+        jint microbatch, jboolean big_cores, jboolean flash_auto, jboolean copy_prefix, jint width, jobject sink) {
     try {
         const auto method = env->GetMethodID(env->GetObjectClass(sink), "onLine", "(I[BZ)V");
         if (!method) return nullptr;
         const auto count = env->GetArrayLength(bodies);
-        if (count < 1 || count > 8 || env->GetArrayLength(caps) != count) {
+        if (width < 1 || width > Inference::max_line_sequences ||
+            count < 1 || count > width || env->GetArrayLength(caps) != count) {
             throw std::runtime_error("Invalid parallel translation size.");
         }
         std::vector<std::string> input;
@@ -211,7 +212,7 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_nativeTranslateLines(JNIEnv *en
             env->DeleteLocalRef(array);
         }
         const auto stats = engine(handle)->translate_lines(input, bytes(env, prefix), limits, threads,
-            {batch_threads, microbatch, false, big_cores != 0, flash_auto != 0}, copy_prefix);
+            {batch_threads, microbatch, false, big_cores != 0, flash_auto != 0}, copy_prefix, nullptr, nullptr, width);
         std::vector<jdouble> values{static_cast<double>(stats.prefill_tokens), static_cast<double>(stats.copied_tokens),
             stats.prefill_ms, stats.decode_ms, stats.setup_ms, stats.first_ms, stats.sampling_ms, stats.prepared_ms};
         for (int index = 0; index < count; ++index) {

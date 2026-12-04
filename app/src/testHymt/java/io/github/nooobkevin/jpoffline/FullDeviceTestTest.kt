@@ -42,7 +42,14 @@ class FullDeviceTestTest {
             FullDeviceTestStep(13, bench, on, warmFirst),
             FullDeviceTestStep(14, bench, on, warmSecond),
         ) + ImageInference.entries.drop(1).mapIndexed { index, variant ->
-            FullDeviceTestStep(15 + index, image, imageCpu.copy(imageInference = variant, warmMode = WarmMode.NO_PREFIX), warmFirst)
+            val cpu = when (variant) {
+                ImageInference.LINE_COPY_WIDE -> imageCpu.copy(threads = 3,
+                    cpu = CpuTuning(batchThreads = 4, microbatch = 512, residentPool = false, bigCores = true))
+                ImageInference.LINE_COPY_WIDE_SYSTEM -> imageCpu.copy(threads = 4,
+                    cpu = CpuTuning(batchThreads = 6, microbatch = 512, residentPool = false, bigCores = false))
+                else -> imageCpu
+            }
+            FullDeviceTestStep(15 + index, image, cpu.copy(imageInference = variant, warmMode = WarmMode.NO_PREFIX), warmFirst)
         }, plan)
         assertEquals(listOf(1, 3, 7, 9, 12), plan.filter { it.reload }.map { it.index })
     }
@@ -113,7 +120,7 @@ class FullDeviceTestTest {
         val table = block.lineSequence().filterNot { it.startsWith("#") }.map { it.split('\t') }.toList()
         val headers = table.first()
         val rows = table.drop(1)
-        assertEquals(19, rows.size)
+        assertEquals(21, rows.size)
         assertTrue(rows.all { it.size == headers.size })
         listOf("Step index", "scope", "Requested CPU repack", "CPU extra buffers used", "Mapped MiB", "Repacked MiB",
             "Wall ms", "First token ms (native)", "GPU prefill wait ms", "GPU decode wait ms", "Decode p50 ms",

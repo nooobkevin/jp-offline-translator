@@ -44,18 +44,23 @@ internal data class ImagePrompt(val prefix: String, val body: String, val cap: I
 
 internal fun imageLinePrefix(target: Language) = TranslationRequest("", target).prompt("")
 
-internal fun <Item> imageLineGroups(items: List<Item>, prompt: (Item) -> ImagePrompt): List<List<Item>> {
+internal fun <Item> imageLineGroups(
+    items: List<Item>, width: Int = 8, copyPrefix: Boolean = false, prompt: (Item) -> ImagePrompt,
+): List<List<Item>> {
     val result = mutableListOf<List<Item>>()
     var group = mutableListOf<Item>()
     var cost = 0
     for (item in items) {
         val request = prompt(item)
-        val estimate = request.prefix.encodeToByteArray().size + request.body.encodeToByteArray().size + request.cap + 8
-        if (group.isNotEmpty() && (group.size == 8 || cost + estimate > 4096)) {
+        val prefixCost = request.prefix.encodeToByteArray().size
+        val bodyCost = request.body.encodeToByteArray().size + request.cap + 8
+        val estimate = bodyCost + if (copyPrefix) 0 else prefixCost
+        if (group.isNotEmpty() && (group.size == width || cost + estimate > 4096)) {
             result += group
             group = mutableListOf()
             cost = 0
         }
+        if (group.isEmpty() && copyPrefix) cost += prefixCost
         group += item
         cost += estimate
     }
@@ -235,6 +240,8 @@ internal fun runImageBatches(
     fits: (ImagePrompt) -> Boolean = { true },
     customTerms: List<GlossaryMatch> = emptyList(),
     independent: ((List<ImagePrompt>, (Int, String, Boolean) -> Unit) -> Unit)? = null,
+    independentWidth: Int = 8,
+    independentCopyPrefix: Boolean = false,
     publish: (Int, String) -> Unit,
 ): ImageBatchResult {
     val receipt = plan.amounts.isNotEmpty() || plan.originals.values.any { it == "領収書" || it == "レシート" }
@@ -285,7 +292,7 @@ internal fun runImageBatches(
         val requests = plan.copies.keys.map { source ->
             source to ImagePrompt(prefix, terminologyBlock(matches(listOf(source)), target) + source, imageTokenCap(source, target))
         }
-        for (group in imageLineGroups(requests) { it.second }) {
+        for (group in imageLineGroups(requests, independentWidth, independentCopyPrefix) { it.second }) {
             checkCancelled()
             initialRequests++
             independent(group.map { it.second }) { index, text, hitLimit ->

@@ -30,10 +30,12 @@ class Inference {
     size_t prepared_tokens = 0;
     double prepared_ms = 0;
     int line_ubatch = 0;
+    int line_width = 0;
     int line_flash = -1;
     bool line_flash_auto = false;
     std::string pool_affinity;
     std::string cpu_report;
+    std::string line_cpu_report;
     int pool_threads = 0;
     unsigned microbatch = 0;
     int requested_microbatch = 0;
@@ -107,14 +109,12 @@ class Inference {
 
     double context_ms = 0;
 
-    static constexpr int max_line_sequences = 8;
-
-    double setup_lines(int threads, CpuTuning tuning, int batch_threads, const CpuAffinity &affinity) {
+    double setup_lines(int threads, CpuTuning tuning, int batch_threads, const CpuAffinity &affinity, int width) {
         check_cancelled();
         if (!model || gpu) throw std::runtime_error("Parallel lines require a loaded CPU model.");
         const auto start = Clock::now();
         const auto ubatch = std::clamp(tuning.microbatch, 128, 512);
-        const bool rebuild = !line_context || line_ubatch != ubatch || line_flash_auto != tuning.flash_auto;
+        const bool rebuild = !line_context || line_ubatch != ubatch || line_flash_auto != tuning.flash_auto || line_width != width;
         if (rebuild) {
             prepared_tokens = 0;
             line_context.reset();
@@ -122,7 +122,7 @@ class Inference {
             params.n_ctx = max_context_size;
             params.n_batch = max_context_size;
             params.n_ubatch = ubatch;
-            params.n_seq_max = max_line_sequences;
+            params.n_seq_max = width;
             params.kv_unified = true;
             params.n_threads = threads;
             params.n_threads_batch = batch_threads;
@@ -131,13 +131,20 @@ class Inference {
             params.abort_callback_data = this;
             flash_attention_observed = -1;
             line_context.reset(llama_init_from_model(model.get(), params));
+            if (!line_context && (tuning.flash_auto || ubatch != 256)) {
+                check_cancelled();
+                params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+                params.n_ubatch = 256;
+                line_context.reset(llama_init_from_model(model.get(), params));
+            }
             if (!line_context) throw std::runtime_error("Could not allocate the parallel translation context.");
             line_ubatch = ubatch;
+            line_width = width;
             line_flash_auto = tuning.flash_auto;
-            line_flash = tuning.flash_auto ? flash_attention_observed : 0;
+            line_flash = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO ? flash_attention_observed : 0;
         }
         llama_set_n_threads(line_context.get(), threads, batch_threads);
-        cpu_report = "decode_threads=" + std::to_string(threads) +
+        line_cpu_report = "decode_threads=" + std::to_string(threads) +
             " prefill_threads=" + std::to_string(batch_threads) +
             " ubatch=" + std::to_string(llama_n_ubatch(line_context.get())) +
             " pool=default affinity=" + (affinity.applied.empty() ? "system" : affinity.applied) +
@@ -174,8 +181,10 @@ class Inference {
     }
 
 public:
+    static constexpr int max_line_sequences = 32;
     enum class Sampling { Automatic, Greedy, Card };
     enum class WarmMode { Default, NoPrefix, Draft };
+    using LogitObserver = void (*)(void *, size_t, llama_sampler *, const float *, int);
 
     struct Stats {
         double load_ms;
@@ -218,13 +227,16 @@ public:
         std::vector<double> steps;
     };
 
-    void discard_line_prefix() { prepared_tokens = 0; }
+    void release_lines() {
+        prepared_tokens = 0;
+        line_context.reset();
+    }
 
     void prepare_line_prefix(const std::string &prefix, int threads, CpuTuning tuning) {
         prepared_tokens = 0;
         const auto batch_threads = tuning.batch_threads == 0 ? threads : std::clamp(tuning.batch_threads, 1, 8);
         const CpuAffinity affinity(tuning.big_cores, std::max(threads, batch_threads));
-        setup_lines(threads, tuning, batch_threads, affinity);
+        setup_lines(threads, tuning, batch_threads, affinity, 8);
         const auto tokens = user_tokens(llama_model_get_vocab(model.get()), prefix);
         if (tokens.size() >= max_context_size) throw std::runtime_error("Parallel prefix is too long.");
         llama_memory_clear(llama_get_memory(line_context.get()), false);
@@ -234,15 +246,17 @@ public:
     }
 
     LineStats translate_lines(const std::vector<std::string> &bodies, const std::string &prefix,
-                              const std::vector<int> &caps, int threads, CpuTuning tuning, bool copy_prefix) {
-        if (bodies.empty() || bodies.size() > max_line_sequences || bodies.size() != caps.size()) {
+                              const std::vector<int> &caps, int threads, CpuTuning tuning, bool copy_prefix,
+                              LogitObserver observe = nullptr, void *observer_data = nullptr, int width = 8) {
+        if (width < 1 || width > max_line_sequences || bodies.empty() ||
+            bodies.size() > static_cast<size_t>(width) || bodies.size() != caps.size()) {
             throw std::runtime_error("Invalid parallel translation size.");
         }
         const auto started = Clock::now();
         const auto batch_threads = tuning.batch_threads == 0 ? threads : std::clamp(tuning.batch_threads, 1, 8);
         const CpuAffinity affinity(tuning.big_cores, std::max(threads, batch_threads));
         LineStats stats;
-        stats.setup_ms = setup_lines(threads, tuning, batch_threads, affinity);
+        stats.setup_ms = setup_lines(threads, tuning, batch_threads, affinity, width);
         const auto *vocab = llama_model_get_vocab(model.get());
         const auto shared = user_tokens(vocab, prefix);
         const auto memory = llama_get_memory(line_context.get());
@@ -296,6 +310,8 @@ public:
             for (size_t seq = 0; seq < sequences; ++seq) {
                 if (logits[seq] < 0) continue;
                 const auto sample_start = Clock::now();
+                if (observe) observe(observer_data, seq, samplers[seq].get(),
+                    llama_get_logits_ith(line_context.get(), logits[seq]), llama_vocab_n_tokens(vocab));
                 const auto token = llama_sampler_sample(samplers[seq].get(), line_context.get(), logits[seq]);
                 stats.sampling_ms += elapsed(sample_start);
                 logits[seq] = -1;
@@ -316,9 +332,10 @@ public:
                     line.text.append(piece.data(), size);
                 }
                 line.hit_limit = line.tokens.size() == static_cast<size_t>(std::clamp(caps[seq], 1, max_generation));
-                logits[seq] = add_line_token(batch.get(), seq, position, token, !line.hit_limit);
-                if (line.hit_limit) logits[seq] = -1;
-                pending = true;
+                if (!line.hit_limit) {
+                    logits[seq] = add_line_token(batch.get(), seq, position, token, true);
+                    pending = true;
+                }
             }
             if (!pending) break;
             const auto step = eval_lines(batch.get());
@@ -330,7 +347,7 @@ public:
 
     void cancel() { cancelled.store(true); }
     void reset_cancel() { cancelled.store(false); }
-    const std::string &cpu_settings() const { return cpu_report; }
+    const std::string &cpu_settings(bool parallel = false) const { return parallel ? line_cpu_report : cpu_report; }
     const LoadStages &load_profile() const { return load_stages; }
     double model_load_ms() const { return load_ms; }
     const char *cpu_extra_buffers() const { return gpu ? "n/a" : extra_cpu_buffers_used ? "on" : "off"; }
@@ -348,8 +365,8 @@ public:
                 const std::string &cache_directory = {}) {
         check_cancelled();
         if (model && path == new_path && !reload) return load_ms;
-        line_context.reset();
-        discard_line_prefix();
+        release_lines();
+        line_cpu_report.clear();
         context.reset();
         pool.reset();
         context_ms = 0;
@@ -408,7 +425,8 @@ public:
                     int max_output = 1024, const std::string &shared_prefix = {},
                     Sampling sampling = Sampling::Automatic, uint32_t seed = LLAMA_DEFAULT_SEED,
                     CpuTuning tuning = {}, bool detailed = false, std::vector<llama_token> *trace_tokens = nullptr,
-                    WarmMode warm_mode = WarmMode::Default, llama_token *trace_stop = nullptr) {
+                    WarmMode warm_mode = WarmMode::Default, llama_token *trace_stop = nullptr,
+                    LogitObserver observe = nullptr, void *observer_data = nullptr) {
         const auto started = Clock::now();
         check_cancelled();
         if (!model) throw std::runtime_error("No model is loaded.");
@@ -533,6 +551,8 @@ public:
         int accepted = 0;
         auto sample = [&](int index) {
             const auto sampling_start = detailed ? Clock::now() : started;
+            if (observe) observe(observer_data, 0, sampler.get(), llama_get_logits_ith(context.get(), index),
+                llama_vocab_n_tokens(vocab));
             const auto token = llama_sampler_sample(sampler.get(), context.get(), index);
             if (detailed) sampling_ms += elapsed(sampling_start);
             return token;
