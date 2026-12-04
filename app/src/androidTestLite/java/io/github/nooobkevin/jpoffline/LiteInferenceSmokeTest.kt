@@ -61,16 +61,15 @@ class LiteInferenceSmokeTest {
                 val start = SystemClock.elapsedRealtime()
                 val lines = withTimeout(120_000L) { recognizeJapanese(bitmap, recognizer, wholeBlocks = false) }
                 val ocrDone = SystemClock.elapsedRealtime()
-                val paragraphs = groupParagraphs(lines).map(OcrParagraph::line)
+                val paragraphs = groupParagraphs(lines)
                 val grouped = SystemClock.elapsedRealtime()
                 report("trial" to trial.toLong(), "line_count" to lines.size.toLong(),
                     "paragraph_count" to paragraphs.size.toLong(), "ocr_ms" to ocrDone - start,
                     "grouping_ms" to grouped - ocrDone)
                 assertTrue("Synthetic Japanese OCR returned no lines", paragraphs.isNotEmpty())
-                if (!ready) continue
-                val translation = withTimeoutOrNull(120_000L) {
+                val translation = if (!ready) null else withTimeoutOrNull(120_000L) {
                     try {
-                        engine.translateInstalled(LiteInput(target, paragraphs.map(OcrLine::text)))
+                        engine.translateInstalled(LiteInput(target, paragraphs.map { it.line.text }))
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Exception) {
@@ -78,19 +77,27 @@ class LiteInferenceSmokeTest {
                         null
                     }
                 }
-                if (translation == null) {
-                    report("trial" to trial.toLong(), "translation_ok" to 0L)
-                    continue
+                val translated = SystemClock.elapsedRealtimeNanos()
+                val rows = mapParagraphRows(lines, paragraphs, translation?.lines ?: paragraphs.map { "星见图书馆开放至下午六点。" })
+                val mapped = SystemClock.elapsedRealtimeNanos()
+                val prepared = prepareFrozenRows(OcrImage(bitmap, lines), rows)
+                val preparedAt = SystemClock.elapsedRealtimeNanos()
+                val rendered = Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
+                try {
+                    val resultCanvas = Canvas(rendered)
+                    resultCanvas.drawBitmap(bitmap, 0f, 0f, null)
+                    val drawStarted = SystemClock.elapsedRealtimeNanos()
+                    prepared.forEach { resultCanvas.drawPreparedOverlay(it, ink) }
+                    val done = SystemClock.elapsedRealtimeNanos()
+                    report("trial" to trial.toLong(), "translation_ok" to if (translation == null) 0L else 1L,
+                        "translation_ms" to (translation?.elapsedMs ?: -1L),
+                        "row_mapping_us" to (mapped - translated) / 1_000,
+                        "overlay_prep_us" to (preparedAt - mapped) / 1_000,
+                        "overlay_draw_us" to (done - drawStarted) / 1_000,
+                        "pipeline_ms" to if (translation == null) -1L else SystemClock.elapsedRealtime() - start)
+                } finally {
+                    rendered.recycle()
                 }
-                val translated = SystemClock.elapsedRealtime()
-                val resultCanvas = Canvas(Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888))
-                val prepared = overlayBackgrounds(OcrImage(bitmap, paragraphs)).map { (box, color) ->
-                    prepareParagraphOverlay(OverlayLabel(box, translation.lines[box.index], color))
-                }
-                prepared.forEach { resultCanvas.drawPreparedOverlay(it, ink) }
-                val done = SystemClock.elapsedRealtime()
-                report("trial" to trial.toLong(), "translation_ok" to 1L, "translation_ms" to translated - grouped,
-                    "draw_ms" to done - translated, "pipeline_ms" to done - start)
             }
         } finally {
             recognizer.close()

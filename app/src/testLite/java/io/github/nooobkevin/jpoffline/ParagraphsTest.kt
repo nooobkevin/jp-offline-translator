@@ -10,28 +10,60 @@ class ParagraphsTest {
         return OcrLine(text, left, top, top + height, rect.quad(), block)
     }
 
-    @Test fun horizontalWrapUsesOneUnitAndUnionOverlayInReadingOrder() {
-        val paragraphs = groupParagraphs(listOf(
+    @Test fun horizontalWrapUsesOneUnitAndMapsTranslationToOriginalRowsInReadingOrder() {
+        val source = listOf(
             row("営業しています。", 10, 48, 132),
             row("本日は午後まで", 10, 22, 160),
             row("案内", 12, 8, 36, 10, 2),
-        ))
+        )
+        val paragraphs = groupParagraphs(source)
         assertEquals(listOf("案内", "本日は午後まで営業しています。"), paragraphs.map { it.line.text })
         assertEquals(listOf(1, 0), paragraphs[1].rows)
-        val mapped = layoutLineBoxes(paragraphs.map { it.line.region }, ImageSize(150f, 100f))
-        assertEquals(OverlayLineBox(1, ImageRect(10f, 22f, 150f, 68f)), mapped[1])
+        val translated = listOf("指南", "今天营业至下午。")
+        val mapped = mapParagraphRows(source, paragraphs, translated)
+        assertEquals(listOf(2, 1, 0), mapped.map(TranslatedRow::index))
+        assertEquals(listOf("指南", "今天营业", "至下午。"), mapped.map(TranslatedRow::text))
+        assertTrue(mapped.all { it.text.isNotEmpty() })
+        assertEquals(listOf(8f, 22f, 48f), mapped.map { source[it.index].region?.bounds?.top })
+    }
+
+    @Test fun proportionalSplitKeepsNumbersAndWordsWholeAndCanLeaveABoxEmpty() {
+        val source = listOf(row("本日は", 10, 10, 120), row("営業を続けます。", 10, 34, 120))
+        val paragraphs = groupParagraphs(source)
+        assertEquals(listOf(TranslatedRow(0, "Total"), TranslatedRow(1, "¥1,280 today")),
+            mapParagraphRows(source, paragraphs, listOf("Total ¥1,280 today")))
+        assertEquals(listOf(TranslatedRow(0, "Open"), TranslatedRow(1, "10:00-18:00")),
+            mapParagraphRows(source, paragraphs, listOf("Open 10:00-18:00")))
+        assertEquals(listOf(TranslatedRow(0, ""), TranslatedRow(1, "Closed")),
+            mapParagraphRows(source, paragraphs, listOf("Closed")))
+        assertEquals(emptyList<TranslatedRow>(), mapParagraphRows(source, paragraphs, listOf("  ")))
+    }
+
+    @Test fun quadSamplingStaysOutsideTheSkewedSourceBoxAndRejectsOutliers() {
+        val quad = ImageQuad(ImagePoint(40f, 10f), ImagePoint(95f, 65f),
+            ImagePoint(80f, 80f), ImagePoint(25f, 25f))
+        val paper = 0xffc9e6d5.toInt()
+        val tint = sampleQuadBackground(quad, 110, 110) { column, row ->
+            if (column - row in 30..31 || column < 35) 0xff131415.toInt() else paper
+        }
+        assertEquals(paper, tint)
+        assertEquals(0xff000000.toInt(), contrastInk(tint))
     }
 
     @Test fun verticalColumnsReadRightToLeftAndFragmentsReadTopDown() {
-        val paragraphs = groupParagraphs(listOf(
+        val source = listOf(
             row("お入りください。", 74, 12, 20, 118),
             row("を閉めて", 100, 84, 20, 60),
             row("戸口", 100, 20, 20, 60),
             row("別の欄", 10, 6, 18, 88, 3),
-        ))
+        )
+        val paragraphs = groupParagraphs(source)
         assertEquals(listOf("戸口を閉めてお入りください。", "別の欄"), paragraphs.map { it.line.text })
         assertEquals(listOf(2, 1, 0), paragraphs[0].rows)
         assertTrue(paragraphs.all(OcrParagraph::vertical))
+        val mapped = mapParagraphRows(source, paragraphs, listOf("关门后请进。", "另一栏"))
+        assertEquals(listOf(2, 1, 0, 3), mapped.map(TranslatedRow::index))
+        assertEquals("关门后请进。", mapped.take(3).joinToString("") { it.text })
     }
 
     @Test fun twoHorizontalLanesDoNotJoinEvenWhenOcrUsesOneBlock() {
@@ -146,6 +178,9 @@ class ParagraphsTest {
         assertEquals(ImageRect(8f, 8f, 128f, 52f), result.first().line.region?.bounds)
         assertEquals(rows[4].region, result[1].line.region)
         assertEquals(null, result.last().line.region)
+        val mapped = mapParagraphRows(rows, result, listOf("今天休业。", "另一个框", "指南"))
+        assertEquals(listOf(0, 2, 4, 3), mapped.map(TranslatedRow::index))
+        assertEquals("指南", mapped.last().text)
     }
 
     private fun assertSeparateRows(rows: List<OcrLine>, order: List<Int> = rows.indices.toList()) {
@@ -153,5 +188,8 @@ class ParagraphsTest {
         assertEquals(order.map { listOf(it) }, result.map(OcrParagraph::rows))
         assertEquals(order.map { rows[it].text }, result.map { it.line.text })
         assertEquals(order.map { rows[it].region }, result.map { it.line.region })
+        val translations = order.map { "译文$it" }
+        assertEquals(order.zip(translations).map { (index, text) -> TranslatedRow(index, text) },
+            mapParagraphRows(rows, result, translations))
     }
 }

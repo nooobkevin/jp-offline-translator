@@ -3,7 +3,9 @@ package io.github.nooobkevin.jpoffline
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -225,9 +227,24 @@ internal fun OverlayPreview(
 internal data class PreparedOverlay(
     val label: OverlayLabel, val text: String, val ink: Paint, val baselineOffset: Float,
     val paragraph: android.text.StaticLayout? = null,
+    val placement: OverlayPlacement? = null,
 )
 
+internal data class OverlayPlacement(val clip: Path, val transform: Matrix, val size: ImageSize)
+
 internal fun android.graphics.Canvas.drawPreparedOverlay(overlay: PreparedOverlay, background: Paint) {
+    val placement = overlay.placement
+    if (placement != null) {
+        withSave {
+            clipPath(placement.clip)
+            drawColor(overlay.label.background)
+            concat(placement.transform)
+            val layout = checkNotNull(overlay.paragraph)
+            translate(placement.size.width * .04f, (placement.size.height - layout.height) / 2f)
+            layout.draw(this)
+        }
+        return
+    }
     val (left, top, right, bottom) = overlay.label.box.bounds
     withSave {
         clipRect(left, top, right, bottom)

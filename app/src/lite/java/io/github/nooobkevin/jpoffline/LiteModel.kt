@@ -47,6 +47,7 @@ internal data class LitePhoto(
     val translated: List<String> = emptyList(),
     val prepared: List<PreparedOverlay> = emptyList(),
     val token: Long = 0,
+    val paragraphs: List<OcrParagraph> = emptyList(),
 )
 
 internal data class LiteState(
@@ -138,6 +139,8 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
         var photoDrawn: Long = -1,
         var ocrDone: Long = -1,
         var groupingMs: Long = -1,
+        var rowMappingMs: Long = -1,
+        var overlayPrepMs: Long = -1,
         var translationDone: Long = -1,
         var drawDone: Long = -1,
         var token: Long = -1,
@@ -190,7 +193,9 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
         if (mutable.value.busy || target == mutable.value.target) return
         pauseLive()
         mutable.update {
-            it.copy(target = target, output = "", photo = it.photo?.let { photo -> LitePhoto(photo.image, target) })
+            it.copy(target = target, output = "", photo = it.photo?.let { photo ->
+                LitePhoto(photo.image, target, paragraphs = photo.paragraphs)
+            })
         }
         translate()
     }
@@ -374,13 +379,13 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
     fun recognizeCapture(bitmap: Bitmap, started: Long) =
         run("Reading Japanese…") { recognizeAndTranslate(bitmap, started) }
 
-    private data class PhotoOcr(val image: OcrImage, val recognizedAt: Long, val groupingMs: Long)
+    private data class PhotoOcr(val photo: LitePhoto, val recognizedAt: Long, val groupingMs: Long)
 
-    private suspend fun ocr(bitmap: Bitmap) = withContext(Dispatchers.Default) {
+    private suspend fun ocr(bitmap: Bitmap, target: LiteTarget) = withContext(Dispatchers.Default) {
         val lines = recognizeJapanese(bitmap, LiteRuntime.recognizer, wholeBlocks = false)
         val recognizedAt = now()
-        val paragraphs = groupParagraphs(lines).map(OcrParagraph::line)
-        PhotoOcr(OcrImage(bitmap, paragraphs), recognizedAt, now() - recognizedAt)
+        val paragraphs = groupParagraphs(lines)
+        PhotoOcr(LitePhoto(OcrImage(bitmap, lines), target, paragraphs = paragraphs), recognizedAt, now() - recognizedAt)
     }
 
     private suspend fun recognizeAndTranslate(source: Bitmap, started: Long) {
@@ -395,13 +400,12 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
         val capture = Capture(started, mutable.value.target, bitmap)
         latestCapture = capture
         mutable.update { it.copy(photo = LitePhoto(OcrImage(bitmap, emptyList()), it.target), status = "Reading Japanese…") }
-        val (image, recognizedAt, groupingMs) = ocr(bitmap)
+        val (photo, recognizedAt, groupingMs) = ocr(bitmap, capture.target)
         capture.ocrDone = recognizedAt
         capture.groupingMs = groupingMs
-        capture.units = image.lines.size
-        val photo = LitePhoto(image, capture.target)
+        capture.units = photo.paragraphs.size
         mutable.update { it.copy(photo = photo) }
-        if (image.lines.isEmpty()) {
+        if (photo.paragraphs.isEmpty()) {
             mutable.update { it.copy(status = "No Japanese text found.") }
             return
         }
@@ -409,7 +413,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
             onWaiting = { mutable.update { it.copy(status = "Checking offline language packs…") } },
             refresh = ::checkPacks,
         )) {
-            PhotoPacks.Ready -> translatePhoto(image, capture.target, LiteRuntime.engine, capture)
+            PhotoPacks.Ready -> translatePhoto(photo, LiteRuntime.engine, capture)
             PhotoPacks.Unavailable -> mutable.update { it.copy(status = "Download the offline language packs to translate.") }
             PhotoPacks.TimedOut -> {
                 mutable.update {
@@ -418,7 +422,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
                 viewModelScope.launch {
                     state.resumePendingPhoto(photo) { pending ->
                         run("Translating offline…") {
-                            translatePhoto(pending.image, pending.target, LiteRuntime.engine, capture)
+                            translatePhoto(pending, LiteRuntime.engine, capture)
                         }
                     }
                 }
@@ -428,32 +432,42 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
 
     fun translate() {
         val current = mutable.value
-        val image = current.photo?.image ?: return
-        if (!current.ready || image.lines.isEmpty()) return
-        run("Translating offline…") { translatePhoto(image, current.target, LiteRuntime.engine) }
+        val photo = current.photo ?: return
+        if (!current.readyFor(photo.target) || photo.paragraphs.isEmpty()) return
+        run("Translating offline…") { translatePhoto(photo, LiteRuntime.engine) }
     }
 
+    private data class PhotoInference(
+        val result: LiteResult, val translatedAt: Long, val rowMappingMs: Long, val overlayPrepMs: Long,
+    )
+
     private suspend fun translatePhoto(
-        image: OcrImage,
-        target: LiteTarget,
+        photo: LitePhoto,
         engine: MlKitEngine,
         capture: Capture? = null,
         draw: CompletableDeferred<Long>? = null,
-    ): Pair<LiteResult, Long> {
+    ): PhotoInference {
         mutable.update { it.copy(status = "Translating offline…") }
-        val result = infer(engine, target, image.lines.map(OcrLine::text))
+        val result = infer(engine, photo.target, photo.paragraphs.map { it.line.text })
         val done = now()
-        val prepared = withContext(Dispatchers.Default) {
-            overlayBackgrounds(image).map { (box, color) ->
-                prepareParagraphOverlay(OverlayLabel(box, result.lines[box.index], color))
-            }
+        val (prepared, mappingMs, prepMs) = withContext(Dispatchers.Default) {
+            val started = now()
+            val rows = mapParagraphRows(photo.image.lines, photo.paragraphs, result.lines)
+            val mapped = now()
+            val overlays = prepareFrozenRows(photo.image, rows)
+            Triple(overlays, mapped - started, now() - mapped)
         }
         val token = ++drawToken
-        val photo = LitePhoto(image, target, result.lines, prepared, token)
-        capture?.let { it.translationDone = done; it.token = token }
-        if (draw != null) pendingDraw = token to draw else history = photo
-        mutable.update { it.copy(photo = photo, status = "", hasHistory = history != null) }
-        return result to done
+        val translated = photo.copy(translated = result.lines, prepared = prepared, token = token)
+        capture?.let {
+            it.translationDone = done
+            it.rowMappingMs = mappingMs
+            it.overlayPrepMs = prepMs
+            it.token = token
+        }
+        if (draw != null) pendingDraw = token to draw else history = translated
+        mutable.update { it.copy(photo = translated, status = "", hasHistory = history != null) }
+        return PhotoInference(result, done, mappingMs, prepMs)
     }
 
     fun overlayDrawn(token: Long, time: Long) {
@@ -496,6 +510,8 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
                     captureToDrawMs = elapsed(it.started, it.drawDone),
                     captureToFreezeMs = elapsed(it.started, it.photoDrawn),
                     groupingMs = it.groupingMs,
+                    rowMappingMs = it.rowMappingMs,
+                    overlayPrepMs = it.overlayPrepMs,
                     width = it.bitmap.width, height = it.bitmap.height,
                 ))
         }
@@ -509,21 +525,26 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
                     val start = now()
                     var ocrDone = -1L
                     var groupingMs = -1L
+                    var rowMappingMs = -1L
+                    var overlayPrepMs = -1L
                     var translationDone = -1L
                     var units = 0
                     var translationMs = -1L
                     var drawDone = -1L
                     val ok = try {
                         if (photo) {
-                            val (image, recognizedAt, groupedIn) = ocr(checkNotNull(bitmap))
+                            val (recognizedPhoto, recognizedAt, groupedIn) = ocr(checkNotNull(bitmap), current.target)
                             ocrDone = recognizedAt
                             groupingMs = groupedIn
-                            units = image.lines.size
+                            units = recognizedPhoto.paragraphs.size
                             if (units > 0) {
                                 val drawn = CompletableDeferred<Long>()
-                                val (result, done) = translatePhoto(image, current.target, engine, draw = drawn)
+                                val (result, done, mappingMs, prepMs) =
+                                    translatePhoto(recognizedPhoto, engine, draw = drawn)
                                 translationDone = done
                                 translationMs = result.elapsedMs
+                                rowMappingMs = mappingMs
+                                overlayPrepMs = prepMs
                                 drawDone = withTimeoutOrNull(1_000) { drawn.await() } ?: -1
                                 pendingDraw = null
                             }
@@ -543,6 +564,8 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
                             ocrToTranslationMs = elapsed(ocrDone, translationDone),
                             translationToDrawMs = elapsed(translationDone, drawDone),
                             groupingMs = groupingMs,
+                            rowMappingMs = rowMappingMs,
+                            overlayPrepMs = overlayPrepMs,
                             width = if (photo) bitmap?.width ?: -1 else -1,
                             height = if (photo) bitmap?.height ?: -1 else -1,
                         ), workers)
