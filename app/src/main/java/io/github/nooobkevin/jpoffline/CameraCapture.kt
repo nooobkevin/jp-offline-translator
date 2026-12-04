@@ -1,0 +1,159 @@
+package io.github.nooobkevin.jpoffline
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.util.Size
+import androidx.activity.compose.BackHandler
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Observer
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
+import java.util.concurrent.atomic.AtomicBoolean
+
+@Composable
+internal fun CameraCapture(onClose: () -> Unit, onCapture: (Bitmap) -> Unit) {
+    val context = LocalContext.current
+    val owner = LocalLifecycleOwner.current
+    val main = remember(context) { ContextCompat.getMainExecutor(context) }
+    val active = remember(owner) { AtomicBoolean(false) }
+    val deliver by rememberUpdatedState(onCapture)
+    val view = remember(context) {
+        PreviewView(context).apply {
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            scaleType = PreviewView.ScaleType.FIT_CENTER
+        }
+    }
+    var capture by remember { mutableStateOf<ImageCapture?>(null) }
+    var streaming by remember { mutableStateOf(false) }
+    var capturing by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    BackHandler(onBack = onClose)
+    DisposableEffect(view, owner) {
+        active.set(true)
+        val preview = Preview.Builder().build()
+        val still = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setOutputFormat(ImageCapture.OUTPUT_FORMAT_JPEG)
+            .setResolutionSelector(
+                ResolutionSelector.Builder().setResolutionStrategy(
+                    ResolutionStrategy(Size(1600, 1200), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER),
+                ).build(),
+            ).build()
+        val stream = Observer<PreviewView.StreamState> { streaming = it == PreviewView.StreamState.STREAMING }
+        view.previewStreamState.observe(owner, stream)
+        var bound: ProcessCameraProvider? = null
+        val future = ProcessCameraProvider.getInstance(context)
+        future.addListener({
+            if (active.get()) {
+                try {
+                    val provider = future.get()
+                    val camera = if (provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) CameraSelector.DEFAULT_BACK_CAMERA
+                    else CameraSelector.DEFAULT_FRONT_CAMERA
+                    preview.setSurfaceProvider(view.surfaceProvider)
+                    provider.bindToLifecycle(owner, camera, preview, still)
+                    bound = provider
+                    capture = still
+                } catch (_: Exception) {
+                    error = "Camera is unavailable. Go back to pick an image."
+                }
+            }
+        }, main)
+        onDispose {
+            active.set(false)
+            view.previewStreamState.removeObserver(stream)
+            bound?.unbind(preview, still)
+        }
+    }
+
+    Column(Modifier.fillMaxSize().padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Point at Japanese text", style = MaterialTheme.typography.titleMedium)
+        AndroidView(factory = { view }, modifier = Modifier.fillMaxWidth().weight(1f))
+        Text(error ?: if (capturing) "Capturing…" else "The photo is processed on this device and is not saved.")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(enabled = streaming && capture != null && !capturing, onClick = {
+                val still = capture ?: return@Button
+                capturing = true
+                error = null
+                view.display?.let { still.targetRotation = it.rotation }
+                still.takePicture(Dispatchers.IO.asExecutor(), object : ImageCapture.OnImageCapturedCallback() {
+                    override fun onCaptureSuccess(image: ImageProxy) {
+                        val bitmap = try {
+                            if (active.get()) decodeCapture(image) else null
+                        } catch (_: Exception) {
+                            null
+                        } finally {
+                            image.close()
+                        }
+                        main.execute {
+                            if (!active.get()) bitmap?.recycle()
+                            else if (bitmap == null) {
+                                capturing = false
+                                error = "Could not read the photo. Try again."
+                            } else deliver(bitmap)
+                        }
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        main.execute {
+                            if (active.get()) {
+                                capturing = false
+                                error = "Could not take a photo. Try again or pick an image."
+                            }
+                        }
+                    }
+                })
+            }) { Text("Capture & translate") }
+            OutlinedButton(onClick = onClose) { Text("Back") }
+        }
+    }
+}
+
+private fun decodeCapture(image: ImageProxy): Bitmap {
+    check(image.format == ImageFormat.JPEG)
+    val buffer = image.planes.single().buffer
+    val bytes = ByteArray(buffer.remaining()).also { buffer.get(it) }
+    val options = BitmapFactory.Options().apply {
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+        inSampleSize = imageSampleSize(image.width, image.height, maxEdge = 3072)
+    }
+    val sampled = checkNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options))
+    val rotation = image.imageInfo.rotationDegrees
+    if (rotation == 0) return sampled
+    val matrix = Matrix().apply { setRotate(rotation.toFloat()) }
+    return Bitmap.createBitmap(sampled, 0, 0, sampled.width, sampled.height, matrix, false).also {
+        if (it !== sampled) sampled.recycle()
+    }
+}

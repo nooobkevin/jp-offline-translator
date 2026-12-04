@@ -9,3 +9,6 @@ local.properties
 *.apk
 *.jks
 *.keystore
+fixtures-private/
+fixtures-kevin-*/
+*.local.tsv
