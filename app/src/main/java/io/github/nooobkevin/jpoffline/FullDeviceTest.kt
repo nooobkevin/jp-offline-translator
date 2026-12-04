@@ -3,7 +3,7 @@ package io.github.nooobkevin.jpoffline
 internal const val FULL_DEVICE_TEST_LABEL = "一鍵完整測試"
 internal const val FULL_DEVICE_TEST_NOTES =
     "Image CPU measures model open and re-open with the packed cache kept. Clear the repack cache before timing first open. " +
-        "Warm image rows compare prefix reuse, experimental drafting and experimental independent lines (no page context). " +
+        "Warm image speed experiments compare prefix reuse, drafting and independent lines (no page context). " +
         "Only the last two rows include OCR; compare them to isolate overlap. " +
         "Benchmark repack Off first, then On. Reload does not clear Android’s filesystem cache; On-after-Off is not disk-cold."
 

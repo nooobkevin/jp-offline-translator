@@ -131,10 +131,11 @@ int main(int argc, char **argv) {
     int failures = 0;
     for (int sample = 0; sample < 3; ++sample) {
         const auto &lines = sample == 2 ? receipt : seven;
-        for (int run = 0; run <= repetitions; ++run) {
-            Stats sequential;
-            const int modes = sample == 0 ? 1 : sample == 1 && std::string(argv[3]) != "-" ? 6 : 4;
-            for (int mode = 0; mode < modes; ++mode) {
+        std::vector<Stats> sequential(repetitions + 1);
+        Stats whole_reference;
+        const int modes = sample == 0 ? 1 : sample == 1 && std::string(argv[3]) != "-" ? 6 : 4;
+        for (int mode = 0; mode < modes; ++mode) {
+            for (int run = 0; run <= repetitions; ++run) {
                 Stats stats;
                 double ocr_ms = 0;
                 if (mode == 0 && sample != 0 && run != 0) {
@@ -145,11 +146,12 @@ int main(int argc, char **argv) {
                 if (mode == 0) {
                     single(engine, stats, sample == 0 ? benchmark : page(lines),
                         sample == 0 ? "" : "【背景信息】\n", 1024, Inference::WarmMode::Default, started);
+                    if (run == 1) whole_reference = stats;
                 } else if (mode == 1) {
                     for (const auto &line : lines) {
                         single(engine, stats, line, prefix, cap(line), Inference::WarmMode::NoPrefix, started);
                     }
-                    sequential = stats;
+                    sequential[run] = stats;
                 } else {
                     if (mode == 4) {
                         ocr_ms = ocr(argv[3]);
@@ -178,21 +180,22 @@ int main(int argc, char **argv) {
                     prompt_counts += std::to_string(line.prompt_tokens);
                     generated += line.tokens.size();
                     limited += line.hit_limit;
-                    if (mode >= 2) {
-                        const auto delta = distance(line, sequential.results[seq]);
-                        changed += delta != 0 || line.hit_limit != sequential.results[seq].hit_limit;
+                    const auto *reference = mode >= 2 ? &sequential[run] :
+                        run > 1 ? (mode == 0 ? &whole_reference : &sequential[1]) : nullptr;
+                    if (reference) {
+                        const auto &expected = reference->results[seq];
+                        const auto delta = distance(line, expected);
+                        changed += delta != 0 || line.hit_limit != expected.hit_limit;
                         edits += delta;
                     }
-                    if (run == 1) {
-                        trace << sample << '\t' << mode << '\t' << seq;
-                        for (auto id : line.tokens) trace << '\t' << id;
-                        trace << '\t' << line.stop << '\n';
-                    }
+                    trace << sample << '\t' << mode << '\t' << run << '\t' << seq;
+                    for (auto id : line.tokens) trace << '\t' << id;
+                    trace << '\t' << line.stop << '\n';
                     if (run == 1 && sample == 1 && mode <= 3) {
                         std::cerr << "public sample mode=" << mode << " seq=" << seq << ": " << line.text << '\n';
                     }
                 }
-                exactness_mismatches += changed;
+                if (mode >= 2) exactness_mismatches += changed;
                 failures += mode >= 4 && stats.prepared_ms <= 0;
                 const auto rate = [](int tokens, double duration) { return duration > 0 ? tokens * 1000 / duration : 0; };
                 const auto reused = mode == 0 ? stats.copied_tokens : 0;

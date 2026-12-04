@@ -554,11 +554,15 @@ public:
                 emit(piece.data(), size);
             }
         };
+        const auto draft_eog = [&](llama_token token) {
+            return token == llama_vocab_eos(vocab) || llama_vocab_is_eog(vocab, token);
+        };
         llama_token pending = LLAMA_TOKEN_NULL;
-        while (decoded < budget) {
+        bool stopped = false;
+        while (decoded < budget && !stopped) {
             check_cancelled();
             const auto token = pending == LLAMA_TOKEN_NULL ? sample(-1) : std::exchange(pending, LLAMA_TOKEN_NULL);
-            if (llama_vocab_is_eog(vocab, token)) {
+            if (llama_vocab_is_eog(vocab, token) || (drafting && token == llama_vocab_eos(vocab))) {
                 if (trace_stop) *trace_stop = token;
                 break;
             }
@@ -581,7 +585,8 @@ public:
                     }
                 }
             }
-            const int count = std::min({static_cast<int>(draft_end - draft), 8, budget - decoded - 1});
+            const int proposed_count = std::min({static_cast<int>(draft_end - draft), 8, budget - decoded - 1});
+            const int count = std::find_if(draft, draft + proposed_count, draft_eog) - draft;
             llama_batch_ext_clear(batch.get());
             add_token(token, position, true);
             for (int index = 0; index < count; ++index) {
@@ -602,11 +607,17 @@ public:
             for (int index = 0; index < count; ++index) {
                 check_cancelled();
                 const auto verified = sample(index);
-                if (verified != draft[index]) {
+                const bool end = draft_eog(verified);
+                if (end || verified != draft[index]) {
                     if (!llama_memory_seq_rm(memory, 0, position + index + 1, -1)) {
                         throw std::runtime_error("Could not discard unverified translation tokens.");
                     }
-                    pending = verified;
+                    if (end) {
+                        if (trace_stop) *trace_stop = verified;
+                        stopped = true;
+                    } else {
+                        pending = verified;
+                    }
                     break;
                 }
                 publish(verified);

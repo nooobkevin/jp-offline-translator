@@ -134,7 +134,8 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_translate(JNIEnv *env, jobject,
             if (env->ExceptionCheck()) throw std::runtime_error("Could not stream token.");
         }, cap, bytes(env, prefix), greedy ? Inference::Sampling::Greedy : Inference::Sampling::Automatic, LLAMA_DEFAULT_SEED,
             {batch_threads, microbatch, resident_pool != 0, big_cores != 0, flash_auto != 0}, detailed != 0, nullptr,
-            static_cast<Inference::WarmMode>(warm_mode));
+            static_cast<Inference::WarmMode>(std::clamp(warm_mode, static_cast<int>(Inference::WarmMode::Default),
+                static_cast<int>(Inference::WarmMode::Draft))));
         const jdouble values[] = {stats.load_ms, stats.prefill_per_second, stats.decode_per_second,
                                   stats.hit_limit ? 1.0 : 0.0,
                                   static_cast<double>(stats.prefill_tokens), static_cast<double>(stats.decode_tokens),
