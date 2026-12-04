@@ -19,6 +19,10 @@ internal data class InferenceStats(
     val reusedTokens: Int,
     val contextMs: Double,
     val firstTokenMs: Double,
+    val samplingMs: Double,
+    val gpuPrefillWaitMs: Double,
+    val gpuDecodeWaitMs: Double,
+    val decodeSamples: DoubleArray,
 )
 
 internal data class CpuTuning(
@@ -63,6 +67,13 @@ internal object ResidentInference {
     @Synchronized
     fun cancel(owner: Any) {
         if (active === owner) engine.cancel(true)
+    }
+
+    @Synchronized
+    fun prepareRestore(owner: Any) {
+        check(active === owner)
+        active = null
+        engine.cancel(false)
     }
 }
 
@@ -120,6 +131,7 @@ internal class NativeEngine {
         prefix: String = "",
         tuning: CpuTuning,
         greedy: Boolean = false,
+        detailed: Boolean = false,
         onCpuFallback: (BackendStatus.Cpu) -> Unit,
         sink: TokenSink,
     ): InferenceStats {
@@ -127,11 +139,12 @@ internal class NativeEngine {
         val sharedPrefix = prefix.encodeToByteArray()
         val stats = backend.translate(::isCancelled, ::unload, { loadCpu(it, threads) }, onCpuFallback, sink::onBytes) { emit ->
             translate(start(), body, threads, cap, sharedPrefix, tuning.batchThreads, tuning.microbatch,
-                tuning.residentPool, tuning.bigCores, tuning.flashAuto, greedy, TokenSink(emit))
+                tuning.residentPool, tuning.bigCores, tuning.flashAuto, greedy, detailed, TokenSink(emit))
         }
         return InferenceStats(
             stats[0], stats[1], stats[2], stats[3] != 0.0, stats[4].toInt(), stats[5].toInt(),
-            stats[6], stats[7], stats[8].toInt(), stats[9], stats[10],
+            stats[6], stats[7], stats[8].toInt(), stats[9], stats[10], stats[11], stats[12], stats[13],
+            stats.copyOfRange(14, stats.size),
         )
     }
 
@@ -170,6 +183,7 @@ internal class NativeEngine {
         bigCores: Boolean,
         flashAuto: Boolean,
         greedy: Boolean,
+        detailed: Boolean,
         sink: TokenSink,
     ): DoubleArray
 }

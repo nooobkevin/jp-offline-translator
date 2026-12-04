@@ -1,8 +1,10 @@
 package io.github.nooobkevin.jpoffline
 
+internal const val JANK_HEADER = "畫面卡頓（錯過 N 幀）"
+internal const val JANK_HINT = "計算翻譯期間畫面未能及時繪製的幀數，用來衡量卡頓。"
+
 internal data class TranslationFrameResult(val frames: Int, val janky: Int, val reportsDropped: Int) {
-    fun label() = "Last translation: $janky / $frames frames missed deadline" +
-        if (reportsDropped == 0) "" else " ($reportsDropped frame reports dropped)"
+    fun label() = "畫面卡頓（錯過 $janky 幀）"
 }
 
 internal class TranslationFrames {

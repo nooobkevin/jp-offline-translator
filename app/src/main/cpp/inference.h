@@ -111,12 +111,17 @@ public:
         size_t reused_tokens;
         double context_ms;
         double first_token_ms;
+        double sampling_ms;
+        double gpu_prefill_wait_ms;
+        double gpu_decode_wait_ms;
+        std::vector<double> decode_samples;
     };
 
     void cancel() { cancelled.store(true); }
     void reset_cancel() { cancelled.store(false); }
     const std::string &cpu_settings() const { return cpu_report; }
     const LoadStages &load_profile() const { return load_stages; }
+    double model_load_ms() const { return load_ms; }
 
     bool prompt_fits(const std::string &prompt, const std::string &prefix, int cap) const {
         check_cancelled();
@@ -174,7 +179,7 @@ public:
     Stats translate(const std::string &prompt, int threads, Sink emit,
                     int max_output = 1024, const std::string &shared_prefix = {},
                     Sampling sampling = Sampling::Automatic, uint32_t seed = LLAMA_DEFAULT_SEED,
-                    CpuTuning tuning = {}) {
+                    CpuTuning tuning = {}, bool detailed = false) {
         const auto started = Clock::now();
         check_cancelled();
         if (!model) throw std::runtime_error("No model is loaded.");
@@ -269,18 +274,26 @@ public:
         }
         const auto prefill_start = Clock::now();
         const int prefill_result = llama_process(context.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        const auto prefill_submit = detailed && gpu ? Clock::now() : prefill_start;
         if (gpu && prefill_result == 0) llama_synchronize(context.get());
         const double prefill_ms = elapsed(prefill_start);
+        const double gpu_prefill_wait_ms = detailed && gpu ? elapsed(prefill_submit) : 0;
         check_cancelled();
         if (prefill_result != 0) throw std::runtime_error("Prompt prefill failed.");
 
         int decoded = 0;
         double decode_ms = 0;
         double first_token_ms = -1;
+        double sampling_ms = 0;
+        double gpu_decode_wait_ms = 0;
+        std::vector<double> decode_samples;
+        if (detailed) decode_samples.reserve(budget);
         std::vector<char> piece(256);
         for (int step = 0; step < budget; ++step) {
             check_cancelled();
+            const auto sampling_start = detailed ? Clock::now() : started;
             auto token = llama_sampler_sample(sampler.get(), context.get(), -1);
+            if (detailed) sampling_ms += elapsed(sampling_start);
             if (llama_vocab_is_eog(vocab, token)) break;
             int size = llama_token_to_piece(vocab, token, piece.data(), piece.size(), 0, false);
             if (size < 0) {
@@ -295,10 +308,14 @@ public:
             add_token(token, input.size() + step, true);
             const auto decode_start = Clock::now();
             const int result = llama_process(context.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            const auto decode_submit = detailed && gpu ? Clock::now() : decode_start;
             if (gpu && result == 0) llama_synchronize(context.get());
-            decode_ms += elapsed(decode_start);
+            const double step_ms = elapsed(decode_start);
+            decode_ms += step_ms;
+            if (detailed && gpu) gpu_decode_wait_ms += elapsed(decode_submit);
             check_cancelled();
             if (result != 0) throw std::runtime_error("Token decoding failed.");
+            if (detailed) decode_samples.push_back(step_ms);
             ++decoded;
             if (gpu) std::this_thread::yield();
         }
@@ -307,6 +324,7 @@ public:
         const auto setup_ms = std::exchange(context_ms, 0.0);
         return {load_ms, prefilled && prefill_ms > 0 ? prefilled * 1000.0 / prefill_ms : 0.0,
                 decoded && decode_ms > 0 ? decoded * 1000.0 / decode_ms : 0.0, decoded == budget,
-                prefilled, decoded, prefill_ms, decode_ms, reuse, setup_ms, first_token_ms};
+                prefilled, decoded, prefill_ms, decode_ms, reuse, setup_ms, first_token_ms,
+                sampling_ms, gpu_prefill_wait_ms, gpu_decode_wait_ms, std::move(decode_samples)};
     }
 };

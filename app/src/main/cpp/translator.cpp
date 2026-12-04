@@ -118,7 +118,8 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_translate(JNIEnv *env, jobject,
                                                           jbyteArray prompt, jint threads, jint cap,
                                                           jbyteArray prefix, jint batch_threads, jint microbatch,
                                                           jboolean resident_pool, jboolean big_cores,
-                                                          jboolean flash_auto, jboolean greedy, jobject sink) {
+                                                          jboolean flash_auto, jboolean greedy,
+                                                          jboolean detailed, jobject sink) {
     try {
         const auto method = env->GetMethodID(env->GetObjectClass(sink), "onBytes", "([B)V");
         if (!method) return nullptr;
@@ -130,15 +131,21 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_translate(JNIEnv *env, jobject,
             env->DeleteLocalRef(array);
             if (env->ExceptionCheck()) throw std::runtime_error("Could not stream token.");
         }, cap, bytes(env, prefix), greedy ? Inference::Sampling::Greedy : Inference::Sampling::Automatic, LLAMA_DEFAULT_SEED,
-            {batch_threads, microbatch, resident_pool != 0, big_cores != 0, flash_auto != 0});
+            {batch_threads, microbatch, resident_pool != 0, big_cores != 0, flash_auto != 0}, detailed != 0);
         const jdouble values[] = {stats.load_ms, stats.prefill_per_second, stats.decode_per_second,
                                   stats.hit_limit ? 1.0 : 0.0,
                                   static_cast<double>(stats.prefill_tokens), static_cast<double>(stats.decode_tokens),
                                   stats.prefill_ms, stats.decode_ms, static_cast<double>(stats.reused_tokens), stats.context_ms,
-                                  stats.first_token_ms};
+                                  stats.first_token_ms, stats.sampling_ms,
+                                  stats.gpu_prefill_wait_ms, stats.gpu_decode_wait_ms};
         const auto count = sizeof(values) / sizeof(*values);
-        auto result = env->NewDoubleArray(count);
-        if (result) env->SetDoubleArrayRegion(result, 0, count, values);
+        auto result = env->NewDoubleArray(count + stats.decode_samples.size());
+        if (result) {
+            env->SetDoubleArrayRegion(result, 0, count, values);
+            if (!stats.decode_samples.empty()) {
+                env->SetDoubleArrayRegion(result, count, stats.decode_samples.size(), stats.decode_samples.data());
+            }
+        }
         return result;
     } catch (const std::exception &error) {
         report(env, error);
@@ -148,12 +155,13 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_translate(JNIEnv *env, jobject,
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_io_github_nooobkevin_jpoffline_NativeEngine_nativeLoadProfile(JNIEnv *env, jobject, jlong handle) {
-    const auto &stages = engine(handle)->load_profile();
+    const auto &inference = *engine(handle);
+    const auto &stages = inference.load_profile();
     char profile[384];
     std::snprintf(profile, sizeof(profile),
-        "Open + metadata: %.1f ms\nMapping + buffer setup: %.1f ms\nWeight load + repack: %.1f ms\n"
+        "Model load: %.1f ms\nOpen + metadata: %.1f ms\nMapping + buffer setup: %.1f ms\nWeight load + repack: %.1f ms\n"
         "Load mode: %s; mapped %.2f MiB; repacked %.2f MiB\nWarmup: 0 ms (disabled)",
-        stages.metadata_ms, stages.map_setup_ms, stages.weights_ms,
+        inference.model_load_ms(), stages.metadata_ms, stages.map_setup_ms, stages.weights_ms,
         stages.load_mode, stages.mapped_mib, stages.repacked_mib);
     return env->NewStringUTF(profile);
 }

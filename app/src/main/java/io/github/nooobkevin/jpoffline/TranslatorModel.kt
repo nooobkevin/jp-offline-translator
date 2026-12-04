@@ -1,14 +1,17 @@
 package io.github.nooobkevin.jpoffline
 
+import android.app.ActivityManager
 import android.app.Application
 import android.content.ContentResolver
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import android.os.Debug
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
+import android.os.Trace
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
@@ -50,11 +53,13 @@ internal data class TranslatorState(
     val imageOutput: String = "",
     val image: OcrImage? = null,
     val imageTranslations: Map<Int, String> = emptyMap(),
-    val benchmark: String = "",
     val backendPreference: BackendPreference = DEFAULT_BACKEND,
     val actualBackend: String? = null,
     val backendSwitching: Boolean = false,
-    val lastFrames: TranslationFrameResult? = null,
+    val metricsOptions: MetricsOptions = MetricsOptions(),
+    val lastMetrics: RunMetrics? = null,
+    val comparison: ComparisonResult? = null,
+    val restoringComparison: Boolean = false,
     val textTarget: Language = preferredLanguage(null),
     val imageTarget: Language = preferredLanguage(null),
     val threads: Int = 4,
@@ -62,6 +67,8 @@ internal data class TranslatorState(
 ) {
     val hasLineText get() = image?.text == ocrText && ocrText.isNotBlank()
     val backendPickerEnabled get() = !busy && !backendSwitching
+    val visibleMetrics get() = lastMetrics.takeIf { metricsOptions.enabled }
+    val runConfig get() = RunConfig(backendPreference, threads, cpuTuning)
     val backendLabel get() = when {
         backendSwitching -> "Switching to ${backendPreference.name}…"
         actualBackend != null -> actualBackend
@@ -83,6 +90,10 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
     }
     private val mutable = MutableStateFlow(TranslatorState(
         backendPreference = migrateBackendPreference(backendPreferences),
+        metricsOptions = MetricsOptions(
+            enabled = preferences.getBoolean(METRICS_PREF, false),
+            detailed = preferences.getBoolean(DETAILED_METRICS_PREF, false),
+        ),
         textTarget = preferredLanguage(preferences.getString(TEXT_TARGET, null)),
         imageTarget = preferredLanguage(preferences.getString(IMAGE_TARGET, null)),
     ))
@@ -113,6 +124,19 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
     fun threads(count: Int) = update { if (it.busy) it else it.copy(threads = count.coerceIn(1, 8)) }
     internal fun tuneCpu(change: (CpuTuning) -> CpuTuning) =
         update { if (it.busy) it else it.copy(cpuTuning = change(it.cpuTuning)) }
+
+    fun enableMetrics(enabled: Boolean) {
+        if (mutable.value.busy) return
+        preferences.edit().putBoolean(METRICS_PREF, enabled).apply()
+        update { it.copy(metricsOptions = it.metricsOptions.copy(enabled = enabled)) }
+    }
+
+    fun enableDetailedMetrics(enabled: Boolean) {
+        if (mutable.value.busy) return
+        preferences.edit().putBoolean(DETAILED_METRICS_PREF, enabled).apply()
+        update { it.copy(metricsOptions = it.metricsOptions.copy(detailed = enabled)) }
+    }
+
     internal fun preferBackend(preference: BackendPreference) = mutable.value.changeBackendIfIdle(preference) {
         saveBackendPreference(backendPreferences, preference)
         update { it.copy(backendPreference = preference, backendSwitching = true) }
@@ -201,7 +225,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             bitmap.recycle()
             return
         }
-        run("Recognizing Japanese text…", measureFrames = true) { recognizeBitmap(bitmap, autoTranslate = true) }
+        run("Recognizing Japanese text…") { recognizeBitmap(bitmap, autoTranslate = true) }
     }
 
     private suspend fun recognizeBitmap(bitmap: Bitmap, autoTranslate: Boolean) {
@@ -246,49 +270,68 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         }
         if (autoTranslate && hasModel && recognized.text.isNotBlank()) {
             val input = mutable.value
-            translateLines(lines, input.imageTarget, input.threads, input.cpuTuning, viewport = null)
+            measureRun(Screen.Image, input.runConfig, input.metricsOptions) { metrics ->
+                translateLines(lines, input.imageTarget, input.runConfig, viewport = null, metrics = metrics)
+                RunOutcome.OK
+            }
         }
     }
 
     internal fun translate(image: Boolean, viewport: ImageRect? = null) {
         val input = mutable.value
-        run("Loading model…", measureFrames = true) {
-            if (image && input.hasLineText) {
-                translateLines(checkNotNull(input.image).lines, input.imageTarget, input.threads, input.cpuTuning, viewport)
-                return@run
-            }
-            val request = if (image) TranslationRequest(input.ocrText, input.imageTarget)
-            else textRequest(input.source, input.textTarget)
-            val chunks = translationChunks(request.text)
-            check(chunks.isNotEmpty()) { "Enter text to translate." }
-            fun display(text: String) = update {
-                if (image) it.copy(imageOutput = text) else it.copy(output = text)
-            }
-            display("")
-            load()
-            val finished = mutableListOf<String>()
-            val throttle = UpdateThrottle()
-            var limited = false
-            for ((index, chunk) in chunks.withIndex()) {
-                checkCancelled()
-                update { it.copy(status = "Translating ${index + 1} of ${chunks.size}…") }
-                val streamed = ByteArrayOutputStream()
-                val stats = engine.translate(request.prompt(chunk), input.threads, tuning = input.cpuTuning,
-                    onCpuFallback = ::showCpuFallback) { bytes ->
-                    streamed.write(bytes)
-                    if (throttle.ready(SystemClock.elapsedRealtime())) {
-                        display((finished + streamed.toString(Charsets.UTF_8.name()).trimEnd('\uFFFD')).joinToString("\n\n"))
-                    }
+        val config = input.runConfig
+        run("Loading model…") {
+            measureRun(if (image) Screen.Image else Screen.Text, config, input.metricsOptions) { metrics ->
+                if (image && input.hasLineText) {
+                    translateLines(checkNotNull(input.image).lines, input.imageTarget, config, viewport, metrics)
+                    RunOutcome.OK
+                } else {
+                    translateText(input, config, image, metrics)
                 }
-                limited = limited || stats.hitLimit
-                finished.add(streamed.toString(Charsets.UTF_8.name()).trim())
-                display(finished.joinToString("\n\n"))
             }
-            update { it.copy(status = if (limited) "Output limit reached; some text may be missing." else "Done.") }
         }
     }
 
-    private fun translateLines(lines: List<OcrLine>, target: Language, threads: Int, tuning: CpuTuning, viewport: ImageRect?) {
+    private fun translateText(input: TranslatorState, config: RunConfig, image: Boolean, metrics: MetricsCollector?): RunOutcome {
+        val request = if (image) TranslationRequest(input.ocrText, input.imageTarget)
+            else textRequest(input.source, input.textTarget)
+        val chunks = translationChunks(request.text)
+        check(chunks.isNotEmpty()) { "Enter text to translate." }
+        fun display(text: String) = update {
+            if (image) it.copy(imageOutput = text) else it.copy(output = text)
+        }
+        display("")
+        load(config)
+        val finished = mutableListOf<String>()
+        val throttle = UpdateThrottle()
+        var limited = false
+        for ((index, chunk) in chunks.withIndex()) {
+            checkCancelled()
+            update { it.copy(status = "Translating ${index + 1} of ${chunks.size}…") }
+            val streamed = ByteArrayOutputStream()
+            val stats = engine.translate(request.prompt(chunk), config.threads, tuning = config.tuning,
+                detailed = metrics?.detailed == true, onCpuFallback = ::showCpuFallback) { bytes ->
+                streamed.write(bytes)
+                if (throttle.ready(SystemClock.elapsedRealtime())) {
+                    display((finished + streamed.toString(Charsets.UTF_8.name()).trimEnd('\uFFFD')).joinToString("\n\n"))
+                }
+            }
+            metrics?.add(stats)
+            limited = limited || stats.hitLimit
+            finished.add(streamed.toString(Charsets.UTF_8.name()).trim())
+            display(finished.joinToString("\n\n"))
+        }
+        if (image && metrics != null) {
+            metrics.image = ImageCounts(finished.sumOf { text -> text.lineSequence().count(String::isNotBlank) },
+                chunks.size, 0, 0, request.text.lineSequence().count(String::isNotBlank))
+        }
+        update { it.copy(status = if (limited) "Output limit reached; some text may be missing." else "Done.") }
+        return if (finished.any(String::isNotBlank)) RunOutcome.OK else RunOutcome.EMPTY
+    }
+
+    private fun translateLines(
+        lines: List<OcrLine>, target: Language, config: RunConfig, viewport: ImageRect?, metrics: MetricsCollector?,
+    ) {
         val start = SystemClock.elapsedRealtime()
         val plan = imageBatchPlan(lines, viewport)
         val total = plan.originals.size
@@ -315,7 +358,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         fun ensureLoaded() {
             if (ready) return
             if (engine.actualBackend == null) update { it.copy(status = "Loading model…") }
-            load()
+            load(config)
             ready = true
         }
         val result = runImageBatches(
@@ -323,9 +366,10 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             fits = { prompt -> ensureLoaded(); engine.promptFits(prompt) },
             translate = { prompt, sink ->
                 ensureLoaded()
-                val stats = engine.translate(prompt.body, threads, prompt.cap, prompt.prefix, tuning,
-                    onCpuFallback = ::showCpuFallback) { sink(it) }
+                val stats = engine.translate(prompt.body, config.threads, prompt.cap, prompt.prefix, config.tuning,
+                    detailed = metrics?.detailed == true, onCpuFallback = ::showCpuFallback) { sink(it) }
                 checkCancelled()
+                metrics?.add(stats)
                 loadMs = stats.loadMs
                 prefillTokens += stats.prefillTokens
                 decodeTokens += stats.decodeTokens
@@ -340,6 +384,8 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                 if (throttle.ready(SystemClock.elapsedRealtime())) display()
             },
         )
+        metrics?.image = ImageCounts(completed.size, result.initialRequests + result.fallbackRequests,
+            result.fallbackRows, result.keptOriginal, plan.parts.size)
         display()
         val elapsed = SystemClock.elapsedRealtime() - start
         val loads = engine.completedLoads - loadsBefore
@@ -358,57 +404,150 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
 
     fun benchmark(reload: Boolean = false) {
         val input = mutable.value
-        run("Preparing model for benchmark…", measureFrames = true) {
-            update { it.copy(benchmark = "") }
-            val before = engine.completedLoads
-            if (reload) engine.close()
-            load()
-            update { it.copy(status = "Running Japanese → English benchmark…") }
-            val output = ByteArrayOutputStream()
-            val power = app.getSystemService(PowerManager::class.java)
-            val thermalBefore = power.currentThermalStatus
-            val stats = engine.translate(TranslationRequest(BENCHMARK_TEXT, Language.English).prompt(BENCHMARK_TEXT),
-                input.threads, tuning = input.cpuTuning, greedy = true, onCpuFallback = ::showCpuFallback) {
-                output.write(it)
+        run("Running Japanese → English benchmark…") {
+            val (outcome) = measureRun(Screen.Benchmark, input.runConfig, input.metricsOptions, reload = reload) { metrics ->
+                benchmarkOnce(input.runConfig, metrics, log = true)
             }
-            val backend = checkNotNull(engine.actualBackend).format(arm64)
-            val thermalAfter = power.currentThermalStatus
-            val priority = Process.getThreadPriority(Process.myTid())
-            val settingsUsed = engine.settingsUsed
-            Log.i("JPTranslator", "Benchmark: backend=$backend $settingsUsed load_ms=${stats.loadMs}" +
-                " reloaded=${engine.completedLoads != before} context_ms=${stats.contextMs}" +
-                " prefill_tokens=${stats.prefillTokens} prefill_ms=${stats.prefillMs}" +
-                " decode_tokens=${stats.decodeTokens} decode_ms=${stats.decodeMs} first_token_ms=${stats.firstTokenMs}" +
-                " reused_tokens=${stats.reusedTokens} thermal=$thermalBefore->$thermalAfter worker_nice=$priority sampler=greedy")
-            val result = buildString {
-                appendLine("Device: ${Build.MODEL}")
-                appendLine("Backend: $backend")
-                if (!arm64) appendLine("x86_64 functional-only; not representative of the vivo phone.")
-                val cpu = input.cpuTuning
-                appendLine("Requested CPU: ${input.threads} decode / ${cpu.batchThreads} prefill threads; " +
-                    "microbatch ${cpu.microbatch}; ${if (cpu.residentPool) "resident" else "default"} pool; " +
-                    "${if (cpu.bigCores) "big cores" else "system affinity"}; Flash ${if (cpu.flashAuto) "Auto" else "Off"}")
-                appendLine("Used: $settingsUsed")
-                val loadLabel = if (engine.completedLoads == before) "Last model load (already resident)" else "Model load"
-                appendLine(String.format(Locale.US, "$loadLabel: %.1f ms", stats.loadMs))
-                appendLine(engine.loadProfile)
-                appendLine(String.format(Locale.US, "Context setup: %.1f ms", stats.contextMs))
-                appendLine(String.format(Locale.US, "First token (after model load): %.1f ms", stats.firstTokenMs))
-                appendLine(String.format(Locale.US, "Prefill: %.2f tokens/s", stats.prefillRate))
-                appendLine(String.format(Locale.US, "Decode: %.2f tokens/s", stats.decodeRate))
-                appendLine("Tokens: ${stats.prefillTokens} prefill, ${stats.decodeTokens} decode, ${stats.reusedTokens} reused (greedy)")
-                appendLine("Thermal status: $thermalBefore → $thermalAfter; worker nice: $priority")
-                append("Translation: ${output.toString(Charsets.UTF_8.name()).trim()}")
-            }
-            update { it.copy(benchmark = result, status = "Benchmark complete.") }
+            update { it.copy(status = if (outcome == RunOutcome.OK) "Benchmark complete." else "Benchmark output was empty.") }
         }
     }
 
-    private fun load(): BackendStatus {
+    fun runComparison() {
+        val input = mutable.value
+        run("Preparing comparison…") {
+            check(modelFile() != null) { "Import the GGUF before running the comparison." }
+            val plan = comparisonPlan()
+            val rows = mutableListOf<ComparisonRow>()
+            val device = DeviceInfo(Build.MANUFACTURER, Build.MODEL)
+            var restored = false
+            update { it.copy(comparison = null) }
+            try {
+                runComparisonPlan(plan, ::checkCancelled, perform = { step ->
+                    update { it.copy(status = "${rows.size + 1}/${plan.size} · ${step.label}",
+                        progress = rows.size.toFloat() / plan.size) }
+                    val (_, metrics) = measureRun(Screen.Benchmark, step.config, input.metricsOptions,
+                        comparison = true, reload = step.trial == BenchmarkTrial.COLD) { collector ->
+                        try {
+                            benchmarkOnce(step.config, collector, log = false)
+                        } catch (_: IllegalStateException) {
+                            checkCancelled()
+                            RunOutcome.ERROR
+                        }
+                    }
+                    rows += ComparisonRow(device, step, checkNotNull(metrics))
+                    update { it.copy(comparison = ComparisonResult(rows.toList(), input.metricsOptions.detailed)) }
+                }, restore = {
+                    update { it.copy(restoringComparison = true, status = "Restoring your backend…", progress = null) }
+                    ResidentInference.prepareRestore(operationOwner)
+                    engine.close()
+                    restored = try {
+                        if (modelFile() != null) load(input.runConfig)
+                        true
+                    } catch (_: IllegalStateException) {
+                        false
+                    }
+                })
+            } catch (_: CancellationException) {
+                update { it.copy(status = if (restored) "Comparison cancelled; backend restored."
+                    else "Comparison cancelled; could not restore the backend.") }
+                return@run
+            }
+            val result = if (operationCancelled) "Comparison cancelled" else "Comparison complete (${rows.size} runs)"
+            update { it.copy(status = if (restored) "$result; backend restored." else "$result; could not restore the backend.") }
+        }
+    }
+
+    private fun benchmarkOnce(config: RunConfig, metrics: MetricsCollector?, log: Boolean): RunOutcome {
+        val before = engine.completedLoads
+        load(config)
+        val output = ByteArrayOutputStream()
+        val stats = engine.translate(TranslationRequest(BENCHMARK_TEXT, Language.English).prompt(BENCHMARK_TEXT),
+            config.threads, tuning = config.tuning, greedy = true, detailed = metrics?.detailed == true,
+            onCpuFallback = ::showCpuFallback) { output.write(it) }
+        checkCancelled()
+        metrics?.add(stats)
+        if (log) {
+            Log.i("JPTranslator", "Benchmark: backend=${engine.actualBackend?.format(arm64)} ${engine.settingsUsed}" +
+                " load_ms=${stats.loadMs} reloaded=${engine.completedLoads != before} context_ms=${stats.contextMs}" +
+                " prefill_tokens=${stats.prefillTokens} prefill_ms=${stats.prefillMs}" +
+                " decode_tokens=${stats.decodeTokens} decode_ms=${stats.decodeMs} first_token_ms=${stats.firstTokenMs}" +
+                " reused_tokens=${stats.reusedTokens} worker_nice=${Process.getThreadPriority(Process.myTid())} sampler=greedy")
+        }
+        return if (output.toString(Charsets.UTF_8.name()).isBlank()) RunOutcome.EMPTY else RunOutcome.OK
+    }
+
+    private fun measureRun(
+        screen: Screen,
+        config: RunConfig,
+        options: MetricsOptions,
+        comparison: Boolean = false,
+        reload: Boolean = false,
+        action: (MetricsCollector?) -> RunOutcome,
+    ): Pair<RunOutcome, RunMetrics?> {
+        val collector = if (options.enabled || comparison) MetricsCollector(options.detailed) else null
+        val detailed = collector?.detailed == true
+        val power = if (detailed) app.getSystemService(PowerManager::class.java) else null
+        val thermalBefore = runCatching { power?.currentThermalStatus }.getOrNull()
+        val loadsBefore = engine.completedLoads
+        val resident = !reload && engine.actualBackend != null
+        val start = SystemClock.elapsedRealtimeNanos()
+        frames.begin(System.nanoTime())
+        val frameResult: TranslationFrameResult
+        if (detailed) {
+            Trace.beginSection("JPTranslator ${screen.label}")
+        }
+        val outcome = try {
+            if (reload) {
+                engine.close()
+            }
+            action(collector).also { checkCancelled() }
+        } finally {
+            if (detailed) Trace.endSection()
+            frameResult = frames.finish()
+            if (!comparison) {
+                Log.i("JPTranslator", "Frames: ${frameResult.label()} total=${frameResult.frames} reports_dropped=${frameResult.reportsDropped}")
+            }
+        }
+        val wallMs = (SystemClock.elapsedRealtimeNanos() - start) / 1e6
+        if (collector == null) return outcome to null
+        val actual = engine.actualBackend
+        val thermalAfter = runCatching { power?.currentThermalStatus }.getOrNull()
+        val metrics = RunMetrics(
+            screen, config, MeasuredBackend.from(actual), FallbackReason.from(actual),
+            ObservedSettings.read(if (actual != null) engine.settingsUsed else ""),
+            LoadMetrics.read(if (actual != null) engine.loadProfile else "", engine.completedLoads != loadsBefore),
+            resident, collector.totals, wallMs, frameResult.takeIf { it.frames > 0 },
+            runCatching { memorySnapshot() }.getOrNull(),
+            outcome, collector.image, collector.decodeSummary(), thermalBefore, thermalAfter,
+        )
+        if (options.enabled) {
+            update { it.copy(lastMetrics = metrics) }
+            Log.i("JPTranslator", metrics.copyText(options.detailed))
+        }
+        return outcome to metrics
+    }
+
+    private fun memorySnapshot(): RunMemory {
+        val system = ActivityManager.MemoryInfo()
+        app.getSystemService(ActivityManager::class.java).getMemoryInfo(system)
+        val process = Debug.MemoryInfo()
+        Debug.getMemoryInfo(process)
+        val debugRss = process.getMemoryStat("summary.total-rss")?.toLongOrNull()?.takeIf { it > 0 }
+        val rss = debugRss ?: procRssKiB()
+        return RunMemory(rss, system.availMem / 1024)
+    }
+
+    private fun procRssKiB(): Long? = runCatching {
+        File("/proc/self/status").useLines { lines ->
+            lines.firstOrNull { it.startsWith("VmRSS:") }?.substringAfter(':')
+                ?.trim()?.substringBefore(' ')?.toLongOrNull()
+        }
+    }.getOrNull()
+
+    private fun load(config: RunConfig = mutable.value.runConfig): BackendStatus {
         val file = checkNotNull(modelFile()) { "No GGUF found. Import the model or use adb push." }
-        val settings = mutable.value
         return try {
-            engine.load(file.absolutePath, settings.backendPreference, settings.threads)
+            engine.load(file.absolutePath, config.backend, config.threads)
         } finally {
             update { it.copy(actualBackend = engine.actualBackend?.format(arm64)) }
         }
@@ -423,16 +562,16 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun cancel() {
+        if (mutable.value.restoringComparison) return
         operationCancelled = true
         ResidentInference.cancel(operationOwner)
         update { it.copy(status = "Cancelling…") }
     }
 
-    private fun run(message: String, measureFrames: Boolean = false, action: suspend () -> Unit) {
+    private fun run(message: String, action: suspend () -> Unit) {
         if (mutable.value.busy) return
         operationCancelled = false
-        update { it.copy(busy = true, status = message, progress = null, lastFrames = if (measureFrames) null else it.lastFrames) }
-        if (measureFrames) frames.begin(System.nanoTime())
+        update { it.copy(busy = true, status = message, progress = null) }
         viewModelScope.launch {
             try {
                 withContext(ResidentInference.worker) {
@@ -450,13 +589,9 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             } catch (failure: Exception) {
                 error(if (operationCancelled) "Cancelled." else failure.localizedMessage ?: "Operation failed.")
             } finally {
-                val frameResult = if (measureFrames) frames.finish() else null
-                if (frameResult != null) {
-                    Log.i("JPTranslator", "Frames: total=${frameResult.frames} janky=${frameResult.janky} reports_dropped=${frameResult.reportsDropped}")
-                }
                 update {
                     it.copy(busy = false, progress = null, backendSwitching = false,
-                        lastFrames = frameResult ?: it.lastFrames)
+                        restoringComparison = false)
                 }
                 if (viewModelScope.isActive) {
                     deferredImage?.let {

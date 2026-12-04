@@ -3,6 +3,7 @@ package io.github.nooobkevin.jpoffline
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -19,6 +20,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -40,6 +42,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -51,11 +54,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
@@ -174,7 +181,10 @@ private fun TranslatorScreen(translator: TranslatorModel) {
             }
             Text("Backend: ${state.backendLabel}")
             BackendPicker(state, translator::preferBackend)
-            state.lastFrames?.let { Text(it.label(), style = MaterialTheme.typography.bodySmall) }
+            MetricsSwitch("Performance metrics", state.metricsOptions.enabled, !state.busy, translator::enableMetrics)
+            if (state.metricsOptions.enabled || state.screen == Screen.Benchmark) {
+                MetricsSwitch("Detailed metrics", state.metricsOptions.detailed, !state.busy, translator::enableDetailedMetrics)
+            }
             when (state.screen) {
                 Screen.Text, Screen.Image -> {
                     val image = state.screen == Screen.Image
@@ -239,7 +249,7 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                 Screen.Benchmark -> {
                     Text("CPU settings apply on the next CPU run. Reload releases the model, not Android’s file cache.")
                     Text("Fixed Japanese → English prompt", style = MaterialTheme.typography.titleMedium)
-                    Text("The model stays loaded unless Android reclaims memory. Benchmarks report the most recent model load.")
+                    Text("Turn on Performance metrics to view and copy the last run’s measurements.")
                     val cpu = state.cpuTuning
                     ThreadControl("Decode", state.threads, !state.busy, translator::threads)
                     ThreadControl("Prefill", cpu.batchThreads, !state.busy) { threads ->
@@ -266,15 +276,10 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                             Text("Reload & run")
                         }
                     }
-                    if (state.benchmark.isNotEmpty()) {
-                        SelectionContainer { Text(state.benchmark) }
-                        OutlinedButton(onClick = {
-                            context.getSystemService(ClipboardManager::class.java)
-                                .setPrimaryClip(ClipData.newPlainText(
-                                    "Benchmark results", listOfNotNull(state.benchmark, state.lastFrames?.label()).joinToString("\n"),
-                                ))
-                        }) { Text("Copy results") }
-                    }
+                    Button(onClick = translator::runComparison, enabled = !state.busy) { Text("Run comparison") }
+                    Text(if (state.model == null) "Import the GGUF before running the comparison."
+                        else "15 runs: four CPU settings and one GPU default, each with a reload and two warm runs.")
+                    state.comparison?.let { ComparisonPanel(it) }
                     if (state.model != null) {
                         TextButton(onClick = { modelPicker.launch(arrayOf("*/*")) }, enabled = !state.busy) {
                             Text("Replace GGUF")
@@ -282,6 +287,7 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                     }
                 }
             }
+            MetricsPanel(state.visibleMetrics, state.metricsOptions.detailed)
         }
         if (state.status.isNotEmpty() || state.busy) {
             HorizontalDivider()
@@ -290,11 +296,52 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                 if (state.busy) {
                     val progress = state.progress
                     if (progress != null) LinearProgressIndicator(progress = { progress }, Modifier.fillMaxWidth())
-                    TextButton(onClick = translator::cancel) { Text("Cancel") }
+                    TextButton(onClick = translator::cancel, enabled = !state.restoringComparison) { Text("Cancel") }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun MetricsSwitch(label: String, checked: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Switch(checked = checked, onCheckedChange = change, enabled = enabled,
+            modifier = Modifier.semantics { contentDescription = label })
+        Text(label)
+    }
+}
+
+@Composable
+internal fun MetricsPanel(metrics: RunMetrics?, detailed: Boolean) {
+    if (metrics == null) return
+    val context = LocalContext.current
+    val block = remember(metrics, detailed) { metrics.copyText(detailed) }
+    HorizontalDivider()
+    SelectionContainer { Text(block, style = MaterialTheme.typography.bodySmall) }
+    OutlinedButton(onClick = { copyReport(context, "Performance metrics", block) }) { Text("Copy metrics") }
+}
+
+@Composable
+private fun ComparisonPanel(result: ComparisonResult) {
+    val context = LocalContext.current
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val block = remember(result) { result.copyText() }
+    Text("Comparison: ${result.rows.size} completed trials")
+    Text(JANK_HINT, style = MaterialTheme.typography.bodySmall)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = { copyReport(context, "Benchmark comparison", block) }) { Text("Copy comparison") }
+        TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Hide TSV" else "Show TSV") }
+    }
+    if (expanded) {
+        SelectionContainer {
+            Text(block, Modifier.horizontalScroll(rememberScrollState()), softWrap = false, fontFamily = FontFamily.Monospace)
+        }
+    }
+}
+
+private fun copyReport(context: Context, label: String, block: String) {
+    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(label, block))
 }
 
 @Composable
