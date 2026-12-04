@@ -26,7 +26,7 @@ jobs:
       - name: Verify Hy-MT3 and Lite
         run: >-
           ./gradlew testHymtDebugUnitTest testLiteDebugUnitTest
-          assembleHymtDebugAndroidTest
+          assembleHymtDebugAndroidTest assembleLiteDebugAndroidTest
           :app:checkHymtDebugOfflineManifest :app:checkLiteDebugLiteManifest
           :app:checkHymtReleaseOfflineManifest :app:checkLiteReleaseLiteManifest
           lintHymtDebug lintLiteDebug assembleHymtDebug assembleLiteDebug
