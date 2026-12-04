@@ -28,6 +28,7 @@ jobs:
           ./gradlew testHymtDebugUnitTest testLiteDebugUnitTest
           assembleHymtDebugAndroidTest
           :app:checkHymtDebugOfflineManifest :app:checkLiteDebugLiteManifest
+          :app:checkHymtReleaseOfflineManifest :app:checkLiteReleaseLiteManifest
           lintHymtDebug lintLiteDebug assembleHymtDebug assembleLiteDebug
       - uses: actions/upload-artifact@v4
         with:

@@ -141,6 +141,7 @@ internal fun OverlayPreview(
     modifier: Modifier = Modifier.fillMaxWidth().height(340.dp),
     drawToken: Long = 0,
     prepared: List<PreparedOverlay>? = null,
+    onPhotoDrawn: () -> Unit = {},
     onOverlayDrawn: () -> Unit = {},
     onTap: (Int) -> Unit,
 ) {
@@ -170,6 +171,8 @@ internal fun OverlayPreview(
     }
     val selectionColor = MaterialTheme.colorScheme.primary.toArgb()
     val firstDraw = remember(drawToken) { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val firstPhotoDraw = remember(bitmap) { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val notifyPhoto by rememberUpdatedState(onPhotoDrawn)
     val notify by rememberUpdatedState(onOverlayDrawn)
     Box(
         modifier.clipToBounds()
@@ -225,6 +228,7 @@ internal fun OverlayPreview(
                             drawRect(left, top, right, bottom, selectionPaint)
                         }
                     }
+                    if (firstPhotoDraw.compareAndSet(false, true)) notifyPhoto()
                     if (showOverlay && firstDraw.compareAndSet(false, true)) notify()
                 }
             },

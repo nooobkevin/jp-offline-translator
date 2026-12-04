@@ -8,6 +8,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val liteScreens = providers.environmentVariable("LITE_SCREEN_DIR")
+
 android {
     namespace = "io.github.nooobkevin.jpoffline"
     compileSdk = 35
@@ -34,6 +36,14 @@ android {
         }
     }
     buildFeatures { compose = true }
+    if (liteScreens.isPresent) {
+        sourceSets.named("testLite") { java.srcDir("src/testLiteScreens/java") }
+        testOptions.unitTests.isIncludeAndroidResources = true
+        testOptions.unitTests.all {
+            it.systemProperty("roborazzi.test.record", "true")
+            it.systemProperty("lite.screen.dir", liteScreens.get())
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -117,6 +127,14 @@ dependencies {
     "liteImplementation"("com.google.mlkit:translate:17.0.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.10.2")
     testImplementation("junit:junit:4.13.2")
+    if (liteScreens.isPresent) {
+        "liteImplementation"("androidx.compose.ui:ui-test-manifest")
+        "testLiteImplementation"(platform("androidx.compose:compose-bom:2025.04.01"))
+        "testLiteImplementation"("androidx.compose.ui:ui-test-junit4")
+        "testLiteImplementation"("org.robolectric:robolectric:4.15.1")
+        "testLiteImplementation"("io.github.takahirom.roborazzi:roborazzi:1.43.1")
+        "testLiteImplementation"("io.github.takahirom.roborazzi:roborazzi-compose:1.43.1")
+    }
     androidTestImplementation(platform("androidx.compose:compose-bom:2025.04.01"))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test:runner:1.6.2")

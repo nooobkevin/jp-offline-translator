@@ -22,22 +22,26 @@ adb install -r app/build/outputs/apk/lite/debug/app-lite-debug.apk
 
 Both APKs target API 35 and run on API 29 or newer. The Hy-MT3 ARM build is specifically for ARMv8.6-A with dot product and i8mm, not older ARM phones. The x86_64 build is for emulator functional checks; **its token rates are not representative of the vivo phone**. The first build needs network access for dependencies. Hy-MT3 (`io.github.nooobkevin.jpoffline`) does not have the `INTERNET` permission. Its flavor manifest strips that permission from ML Kit's transport dependency. The build checks source and merged permissions for both flavors.
 
-Both APKs retain `ACCESS_NETWORK_STATE` from ML Kit's datatransport dependency. Hy-MT3 can query connectivity, but cannot open network sockets without `INTERNET`.
+Both APKs retain `ACCESS_NETWORK_STATE` from ML Kit's datatransport dependency. Hy-MT3 can query connectivity, but cannot open its own network sockets without `INTERNET`. ML Kit OCR in both flavors and ML Kit Translation in Lite can use Play services `TelemetryLogging` IPC if Play services is present; the app permission does not govern that separate process.
 
 The build enables `GGML_VULKAN=ON` for `arm64-v8a` and `x86_64`. CMake uses the pinned NDK's host `glslc` (shaderc) and fetches checksum-pinned Vulkan and SPIR-V headers. Only compiled shaders and backend code ship in the APK; the JNI library links to Android's system `libvulkan.so`.
 
 ## JP Offline Lite
 
-Lite (`io.github.nooobkevin.jpoffline.lite`) installs alongside Hy-MT3 and does not ship llama.cpp or use a GGUF. It uses bundled Japanese OCR and Google ML Kit's on-device Japanese → Simplified Chinese or English translation. Lite declares `INTERNET` for explicit language-pack downloads, restricts Android's trusted HTTPS domains to the SDK's model download hosts, and removes the SDK's CCT telemetry transport registration. Translation checks for installed packs and never initiates a download.
+Lite (`io.github.nooobkevin.jpoffline.lite`) installs alongside Hy-MT3 and does not ship llama.cpp or use a GGUF. It uses bundled Japanese OCR and Google ML Kit's on-device Japanese → Simplified Chinese or English translation. Lite declares `INTERNET` for explicit language-pack downloads, restricts trusted HTTPS domains for **in-app** HTTPS, and removes the SDK's CCT telemetry transport registration. ML Kit pack downloads use the system `DownloadManager`, which is outside the app's network security config, as is Play services IPC. Lite checks for installed packs and never initiates a download as part of translation.
 
 For a Lite-only build, run `./gradlew testLiteDebugUnitTest lintLiteDebug assembleLiteDebug`. Only Hy-MT3 depends on the `:hymt-native` CMake build.
 
-1. Select the target and tap **下載離線語言包** while online. Japanese is needed for either target; Simplified Chinese needs a second pack. Each download is about 30 MB. Wait for **已就緒**.
-2. Turn off network access. In **Image**, tap **Pick image**, use **Camera**, or share an image to Lite. Ready packs allow automatic translation after OCR. Tap a translated block to read its full text; switch to **Original** for the unmodified photo. If needed, use **Translate with Google** to retranslate after changing the target.
-3. Keep the same photo selected, go to **Benchmark** and tap **一鍵完整測試**, then **Copy results TSV**. Engine `1` is ML Kit; target `1` is Simplified Chinese and `2` is English. Trials `0`, `1`, and `2` are client cold, first warm, and second warm. Photo timing includes OCR but excludes picking and decoding; cold translation includes client creation and first inference, not downloading or necessarily an OS-cold process. The <5 s target is **unverified on device**.
+1. Select the target and tap **⋮ → 下載離線語言包** while online. Japanese is needed for either target; Simplified Chinese needs a second pack. Downloads are around 30 MB per model and vary by language. Wait for **已就緒**.
+2. Turn off network access. Enable the camera and tap the round shutter, select a photo with the gallery button, or share an image to Lite. The result freezes the photo and overlays translated blocks when packs are ready. **Copy** and **Share** act on the full result; **Back** resumes the camera. The history icon opens the last result in this session.
+3. Keep the same photo selected, tap **⋮ → Benchmark / 一鍵完整測試 → 一鍵完整測試**, then **Copy results TSV**. Engine `1` is ML Kit; targets `1` and `2` are Simplified Chinese and English. `trial=-1` records the real capture/pick and first overlay draw. Trials `0`, `1`, `2` repeat OCR and translation on the already-decoded bitmap with a fresh translator client and then two warm runs, comparing `workers=4` and `workers=1`. Missing stages are `-1`. The <5 s and stretch targets are **unverified on vivo**.
 4. Tap **系統翻譯探測** and **Copy probe TSV** to report Android's API 31+ system translation capabilities separately from ML Kit. No compatible system service is assumed.
 
 Lite sends whole OCR blocks to the translator and keeps the original block-to-overlay mapping. Blocks retain more context than individual lines, but dense blocks can be hard to fit in the overlay. ML Kit does not provide document context, a glossary, or a Traditional Chinese target; Japanese-to-Chinese uses an English pivot. OCR, not translation, determines how well vertical text and furigana are read.
+
+Cold-open timing requires granting camera permission first, then force-stopping Lite and reopening it. `open_to_preview_ms` starts at Activity entry; `process_to_preview_ms` starts at Android's recorded process start. Both end when CameraX reports a streaming preview and the shutter is enabled. Benchmark `total_ms` excludes drawing; `capture_to_draw_ms` is the measured end-to-end capture result.
+
+For host UI snapshots only, set `LITE_SCREEN_DIR` to an output folder containing a self-generated `synthetic-japanese.jpg`, then run `./gradlew testLiteDebugUnitTest --tests '*TranslateScreenSnapshotTest'`. Roborazzi renders the controls with a camera placeholder and mock translation. Leave `LITE_SCREEN_DIR` unset for APK builds.
 
 ## Load the model
 

@@ -27,12 +27,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
@@ -42,6 +44,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -87,7 +90,7 @@ internal fun LiteTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xffa8c7fa)), content = content)
 }
 
-private enum class Panel { Packs, Tools, Source, Target }
+private enum class Panel { Packs, Tools, Source, Target, Text }
 
 @Composable
 private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
@@ -100,6 +103,7 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
     var panel by rememberSaveable { mutableStateOf<Panel?>(null) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { cameraGranted = it }
     val photo = state.photo
+    var showTranslation by remember(photo?.image?.bitmap) { mutableStateOf(true) }
     val live = photo == null
     val clipboard = context.getSystemService(ClipboardManager::class.java)
     val fullText = photo?.translated?.joinToString("\n").orEmpty()
@@ -120,6 +124,7 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
             shutterEnabled = camera?.ready == true && !state.busy,
             galleryEnabled = !state.busy && camera?.capturing != true,
             translated = fullText.isNotBlank(),
+            showingOriginal = !showTranslation,
             history = state.hasHistory && !state.busy,
             flash = camera?.torchAvailable == true,
             flashOn = camera?.torchOn == true,
@@ -131,7 +136,9 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
             onSource = { panel = Panel.Source },
             onTarget = { panel = Panel.Target },
             onPacks = { panel = Panel.Packs },
-            onBenchmark = { panel = Panel.Tools },
+            onBenchmark = { showTranslation = true; panel = Panel.Tools },
+            onText = { panel = Panel.Text },
+            onToggleOriginal = { showTranslation = !showTranslation },
             onCapture = { camera?.takePhoto?.invoke() },
             onGallery = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
             onCopy = { clipboard.setPrimaryClip(ClipData.newPlainText("Translation", fullText)) },
@@ -148,7 +155,10 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
         photo != null -> {
             val view = LocalView.current
             controls(null) { modifier ->
-                FrozenPhoto(photo, modifier) {
+                FrozenPhoto(photo, modifier, showTranslation, onPhotoDrawn = {
+                    val time = SystemClock.elapsedRealtime()
+                    view.post { model.photoDrawn(photo.image.bitmap, time) }
+                }) {
                     val time = SystemClock.elapsedRealtime()
                     view.post { model.overlayDrawn(photo.token, time) }
                 }
@@ -190,17 +200,35 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
         Panel.Tools -> ToolsDialog("Benchmark & system probe", { panel = null }) {
             BenchmarkPanel(state, model)
         }
+        Panel.Text -> ToolsDialog("Translate Japanese text", { panel = null }) {
+            OutlinedTextField(state.text, model::text, Modifier.fillMaxWidth(), enabled = !state.busy,
+                label = { Text("日本語") })
+            Button(onClick = model::translateText, enabled = !state.busy && state.ready && state.text.isNotBlank()) {
+                Text("Translate to ${state.target.cameraLabel}")
+            }
+            if (state.output.isNotBlank()) {
+                SelectionContainer { Text(state.output) }
+                GoogleAttribution()
+            }
+        }
         null -> Unit
     }
 }
 
 @Composable
-internal fun FrozenPhoto(photo: LitePhoto, modifier: Modifier, onOverlayDrawn: () -> Unit = {}) {
+internal fun FrozenPhoto(
+    photo: LitePhoto,
+    modifier: Modifier,
+    showTranslation: Boolean = true,
+    onPhotoDrawn: () -> Unit = {},
+    onOverlayDrawn: () -> Unit = {},
+) {
     key(photo.image.bitmap) {
-        val labels = androidx.compose.runtime.remember(photo.prepared) { photo.prepared.map(PreparedOverlay::label) }
+        val prepared = if (showTranslation) photo.prepared else emptyList()
+        val labels = remember(prepared) { prepared.map(PreparedOverlay::label) }
         OverlayPreview(
             photo.image.bitmap, labels, labels.isNotEmpty(), null, {}, modifier,
-            photo.token, photo.prepared, onOverlayDrawn,
+            photo.token, prepared, onPhotoDrawn, onOverlayDrawn,
         ) {}
     }
 }
@@ -221,14 +249,14 @@ private fun ToolsDialog(title: String, dismiss: () -> Unit, content: @Composable
 @Composable
 private fun BenchmarkPanel(state: LiteState, model: LiteModel) {
     Button(onClick = model::benchmark, enabled = !state.busy && state.ready) { Text("一鍵完整測試") }
-    Text("照片（若已選取）與短句各測三次：冷啟一次、暖啟兩次。-1 = 未測得。")
+    Text("照片比較 4 與 1 個工作槽；各冷啟一次、暖啟兩次。短句另測三次。-1 = 未測得。")
     if (state.busy) Text(state.status.ifBlank { "Benchmark running…" })
     if (state.rows.isNotEmpty()) {
         CopyTsv("Copy results TSV", state.rows.liteTsv(), enabled = !state.busy)
         state.rows.forEach { row ->
             val kind = if (row.photo) "Photo" else "Sentence"
             val trial = when (row.trial) { -1 -> "capture"; 0 -> "cold"; else -> "warm ${row.trial}/2" }
-            Text("ML Kit · $kind · $trial: ${if (row.ok) "${row.totalMs} ms" else "failed"}")
+            Text("ML Kit · $kind · $trial · ×${row.workers}: ${if (row.ok) "${row.totalMs} ms" else "failed"}")
         }
     }
     HorizontalDivider()

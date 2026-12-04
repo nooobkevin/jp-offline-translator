@@ -1,6 +1,5 @@
 package io.github.nooobkevin.jpoffline
 
-import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.common.MlKitException
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.common.model.RemoteModelManager
@@ -8,50 +7,65 @@ import com.google.mlkit.nl.translate.TranslateRemoteModel
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
-import java.util.concurrent.ExecutionException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.tasks.await
 
-internal class MlKitBackend : LiteBackend {
+internal class MlKitBackend(private val workers: Int = 4) : LiteBackend, AutoCloseable {
     private val manager get() = RemoteModelManager.getInstance()
     private val clients = mutableMapOf<LiteTarget, Translator>()
+    private val slots = Semaphore(workers)
 
-    override fun downloaded(): Set<LanguagePack> {
-        val codes = Tasks.await(manager.getDownloadedModels(TranslateRemoteModel::class.java))
+    override suspend fun downloaded(): Set<LanguagePack> {
+        val codes = manager.getDownloadedModels(TranslateRemoteModel::class.java).await()
             .mapTo(mutableSetOf()) { it.language }
         return LanguagePack.entries.filterTo(mutableSetOf()) { it.code in codes }
     }
 
-    override fun download(pack: LanguagePack) {
-        Tasks.await(manager.download(
+    override suspend fun download(pack: LanguagePack) {
+        manager.download(
             TranslateRemoteModel.Builder(pack.code).build(),
             DownloadConditions.Builder().build(),
-        ))
+        ).await()
     }
 
     @Synchronized
-    override fun translate(target: LiteTarget, lines: List<String>): List<String> {
+    private fun client(target: LiteTarget) = clients.getOrPut(target) {
+        Translation.getClient(TranslatorOptions.Builder()
+            .setSourceLanguage(LanguagePack.Japanese.code)
+            .setTargetLanguage(target.code)
+            .build())
+    }
+
+    override suspend fun translate(target: LiteTarget, lines: List<String>): List<String> {
         if (lines.isEmpty()) return emptyList()
-        val client = clients.getOrPut(target) {
-            Translation.getClient(TranslatorOptions.Builder()
-                .setSourceLanguage(LanguagePack.Japanese.code)
-                .setTargetLanguage(target.code)
-                .build())
-        }
-        return lines.chunked(4).flatMap { batch ->
-            val tasks = batch.map(client::translate)
-            Tasks.await(Tasks.whenAllComplete(tasks))
-            tasks.map { Tasks.await(it) }
+        val client = client(target)
+        return translateBlocks(lines, workers) { line ->
+            slots.withPermit { client.translate(line).await() }
         }
     }
 
     @Synchronized
-    fun reset() {
+    override fun close() {
         clients.values.forEach(Translator::close)
         clients.clear()
     }
 }
 
+internal suspend fun <Input, Output> translateBlocks(
+    items: List<Input>,
+    workers: Int,
+    translate: suspend (Input) -> Output,
+): List<Output> = coroutineScope {
+    if (workers == 1) items.map { translate(it) }
+    else items.chunked(workers).flatMap { batch -> batch.map { async { translate(it) } }.awaitAll() }
+}
+
 internal fun mlKitErrorCode(error: Exception): Int =
-    ((if (error is ExecutionException) error.cause else error) as? MlKitException)?.errorCode ?: -1
+    (error as? MlKitException)?.errorCode ?: -1
 
 internal fun packErrorReason(code: Int): String = when (code) {
     MlKitException.NETWORK_ISSUE, MlKitException.UNAVAILABLE, MlKitException.DEADLINE_EXCEEDED ->

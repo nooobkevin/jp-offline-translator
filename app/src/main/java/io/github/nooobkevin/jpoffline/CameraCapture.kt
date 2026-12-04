@@ -125,7 +125,8 @@ internal fun CameraPreview(
                     bound = provider
                     capture = still
                 } catch (_: Exception) {
-                    error = "Camera is unavailable. Go back to pick an image."
+                    error = if (immersive) "Camera is unavailable. Try picking an image."
+                    else "Camera is unavailable. Go back to pick an image."
                 }
             }
         }, main)
@@ -145,42 +146,42 @@ internal fun CameraPreview(
         torchOn = torchOn,
         toggleTorch = { boundCamera?.cameraControl?.enableTorch(!torchOn) },
         takePhoto = takePhoto@{
-                val still = capture ?: return@takePhoto
-                if (!streaming || capturing) return@takePhoto
-                val started = SystemClock.elapsedRealtime()
-                capturing = true
-                error = null
-                view.display?.let { still.targetRotation = it.rotation }
-                still.takePicture(Dispatchers.IO.asExecutor(), object : ImageCapture.OnImageCapturedCallback() {
-                    override fun onCaptureSuccess(image: ImageProxy) {
-                        val bitmap = try {
-                            if (active.get()) decodeCapture(image) else null
-                        } catch (_: Exception) {
-                            null
-                        } finally {
-                            image.close()
-                        }
-                        main.execute {
-                            if (!active.get()) bitmap?.recycle()
-                            else if (bitmap == null) {
-                                capturing = false
-                                error = "Could not read the photo. Try again."
-                            } else {
-                                capturing = false
-                                deliver(bitmap, started)
-                            }
+            val still = capture ?: return@takePhoto
+            if (!streaming || capturing) return@takePhoto
+            val started = SystemClock.elapsedRealtime()
+            capturing = true
+            error = null
+            view.display?.let { still.targetRotation = it.rotation }
+            still.takePicture(Dispatchers.IO.asExecutor(), object : ImageCapture.OnImageCapturedCallback() {
+                override fun onCaptureSuccess(image: ImageProxy) {
+                    val bitmap = try {
+                        if (active.get()) decodeCapture(image) else null
+                    } catch (_: Exception) {
+                        null
+                    } finally {
+                        image.close()
+                    }
+                    main.execute {
+                        if (!active.get()) bitmap?.recycle()
+                        else if (bitmap == null) {
+                            capturing = false
+                            error = "Could not read the photo. Try again."
+                        } else {
+                            capturing = false
+                            deliver(bitmap, started)
                         }
                     }
+                }
 
-                    override fun onError(exception: ImageCaptureException) {
-                        main.execute {
-                            if (active.get()) {
-                                capturing = false
-                                error = "Could not take a photo. Try again or pick an image."
-                            }
+                override fun onError(exception: ImageCaptureException) {
+                    main.execute {
+                        if (active.get()) {
+                            capturing = false
+                            error = "Could not take a photo. Try again or pick an image."
                         }
                     }
-                })
+                }
+            })
         },
     )) { modifier -> AndroidView(factory = { view }, modifier = modifier) }
 }

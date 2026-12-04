@@ -1,5 +1,8 @@
 package io.github.nooobkevin.jpoffline
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -14,13 +17,13 @@ class LiteEngineTest {
         val downloads = mutableListOf<LanguagePack>()
         var fail = false
         var translated = emptyList<String>()
-        override fun downloaded() = installed.toSet()
-        override fun download(pack: LanguagePack) {
+        override suspend fun downloaded() = installed.toSet()
+        override suspend fun download(pack: LanguagePack) {
             downloads += pack
             check(!fail)
             installed += pack
         }
-        override fun translate(target: LiteTarget, lines: List<String>): List<String> {
+        override suspend fun translate(target: LiteTarget, lines: List<String>): List<String> {
             translated = lines
             return lines.map { "translated:$it" }
         }
@@ -35,7 +38,7 @@ class LiteEngineTest {
         assertNull(selectTranslationEngine(listOf(notSupported), LiteTarget.English))
     }
 
-    @Test fun onlyExplicitDownloadTransitionsFromMissingToReady() {
+    @Test fun onlyExplicitDownloadTransitionsFromMissingToReady() = runBlocking {
         val backend = Backend()
         val statuses = mutableListOf(packStatus(backend.downloaded(), LanguagePack.Chinese))
         downloadPack(LanguagePack.Chinese, backend, { -1 }, { statuses += it })
@@ -43,7 +46,7 @@ class LiteEngineTest {
         assertEquals(listOf(LanguagePack.Chinese), backend.downloads)
     }
 
-    @Test fun downloadFailureIsRetryableAndReportsOnlyAnErrorCode() {
+    @Test fun downloadFailureIsRetryableAndReportsOnlyAnErrorCode() = runBlocking {
         val backend = Backend().apply { fail = true }
         val statuses = mutableListOf<PackStatus>()
         downloadPack(LanguagePack.Chinese, backend, { 17 }, { statuses += it })
@@ -54,18 +57,18 @@ class LiteEngineTest {
         assertEquals(PackStatus(PackStage.Ready), statuses.last())
     }
 
-    @Test fun translationRefusesMissingPacksWithoutDownloading() {
+    @Test fun translationRefusesMissingPacksWithoutDownloading() = runBlocking {
         val backend = Backend().apply { installed += LanguagePack.Japanese }
         val engine = MlKitEngine(backend)
         assertEquals(setOf(LanguagePack.Japanese), engine.prepare(LiteTarget.Chinese))
         assertThrows(IllegalStateException::class.java) {
-            engine.translate(LiteInput(LiteTarget.Chinese, listOf("架空")))
+            runBlocking { engine.translate(LiteInput(LiteTarget.Chinese, listOf("架空"))) }
         }
         assertEquals(emptyList<LanguagePack>(), backend.downloads)
         assertEquals(emptyList<String>(), backend.translated)
     }
 
-    @Test fun translationKeepsBlockOrderAndDeduplicatesCallsWithoutDownloading() {
+    @Test fun translationKeepsBlockOrderAndDeduplicatesCallsWithoutDownloading() = runBlocking {
         val backend = Backend().apply { installed += LanguagePack.Japanese }
         val result = MlKitEngine(backend).translate(LiteInput(LiteTarget.English, listOf("最初", "", "次", "最初")))
         assertEquals(listOf("最初", "次"), backend.translated)
@@ -73,15 +76,43 @@ class LiteEngineTest {
         assertEquals(emptyList<LanguagePack>(), backend.downloads)
     }
 
+    @Test fun cancellingPackWorkDoesNotReportFailure() {
+        val statuses = mutableListOf<PackStatus>()
+        val backend = object : LiteBackend by Backend() {
+            override suspend fun download(pack: LanguagePack) { throw CancellationException() }
+        }
+        assertThrows(CancellationException::class.java) {
+            runBlocking { downloadPack(LanguagePack.Chinese, backend, { -1 }) { statuses += it } }
+        }
+        assertEquals(listOf(PackStatus(PackStage.Downloading)), statuses)
+    }
+
+    @Test fun boundedRequestsPreserveOrderEvenWithDifferentCompletionTimes() = runBlocking {
+        var active = 0
+        var peak = 0
+        val blocks = (0..11).toList()
+        val output = translateBlocks(blocks, 4) { block ->
+            active++
+            peak = maxOf(peak, active)
+            delay((4 - block % 4).toLong())
+            active--
+            block * 3
+        }
+        assertEquals(4, peak)
+        assertEquals(blocks.map { it * 3 }, output)
+    }
+
     @Test fun benchmarkAndProbeTsvOnlyHaveNumericData() {
         val rows = listOf(
-            LiteBenchmarkRow(1, 1, true, 0, 3, 10, 25, 37, true),
+            LiteBenchmarkRow(1, 1, true, -1, 3, 10, 25, 37, true,
+                LiteStages(401, 730, 200, 19, 25, 10, 54, 1600, 900, 478, 10)),
             LiteBenchmarkRow(1, 2, false, 1, 0, 0, -1, 4, false),
         )
         val lines = rows.liteTsv().lines()
         assertTrue(lines.first().startsWith("engine\t"))
-        assertEquals("1\t1\t1\t0\t3\t10\t25\t37\t1", lines[1])
-        assertEquals("1\t2\t0\t1\t0\t0\t-1\t4\t0", lines[2])
+        assertEquals("1\t1\t1\t-1\t3\t10\t25\t37\t1\t401\t730\t200\t19\t25\t10\t54\t1600\t900\t478\t10\t4", lines[1])
+        assertEquals(listOf("-1", "4"), lines[2].split('\t').takeLast(2))
+        assertTrue(lines.drop(1).all { it.split('\t').size == lines[0].split('\t').size })
         val probe = SystemProbe(35, true, false, -1, -2).tsv()
         assertEquals("35\t1\t0\t-1\t-2", probe.lines()[1])
         assertTrue((lines.drop(1) + probe.lines().drop(1)).flatMap { it.split('\t') }.all { it.toLongOrNull() != null })

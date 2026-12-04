@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.net.Uri
+import android.os.Process
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -46,6 +47,8 @@ internal data class LiteState(
     val status: String = "",
     val photo: LitePhoto? = null,
     val hasHistory: Boolean = false,
+    val text: String = "",
+    val output: String = "",
     val rows: List<LiteBenchmarkRow> = emptyList(),
     val probe: SystemProbe? = null,
 ) {
@@ -69,6 +72,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
     private var pendingDraw: Pair<Long, CompletableDeferred<Long>>? = null
     private var opened = -1L
     private var previewMs = -1L
+    private var processToPreviewMs = -1L
     private var warmup: Job? = null
     private var warmupDoneMs = -1L
     private var warmupMs = -1L
@@ -78,6 +82,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
         val target: LiteTarget,
         val bitmap: Bitmap,
         var units: Int = 0,
+        var photoDrawn: Long = -1,
         var ocrDone: Long = -1,
         var translationDone: Long = -1,
         var drawDone: Long = -1,
@@ -87,13 +92,20 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
     fun opened(at: Long) {
         opened = at
         previewMs = -1
+        processToPreviewMs = -1
         warmupDoneMs = -1
         warmupMs = -1
+        warmup?.cancel()
+        warmup = null
     }
 
     fun startWarmup(at: Long, previewReady: Boolean) {
         if (at != opened) return
-        if (previewReady && previewMs < 0) previewMs = now() - at
+        if (previewReady && previewMs < 0) {
+            val readyAt = now()
+            previewMs = readyAt - at
+            processToPreviewMs = readyAt - Process.getStartElapsedRealtime()
+        }
         if (warmup != null) return
         warmup = viewModelScope.launch {
             if (previewReady) delay(100)
@@ -118,7 +130,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
-                // A failed warm-up must never prevent real inference.
+                warmupMs = -1
             }
         }
     }
@@ -127,8 +139,20 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
 
     fun target(target: LiteTarget) {
         if (mutable.value.busy || target == mutable.value.target) return
-        mutable.update { it.copy(target = target, photo = it.photo?.let { photo -> LitePhoto(photo.image, target) }) }
+        mutable.update {
+            it.copy(target = target, output = "", photo = it.photo?.let { photo -> LitePhoto(photo.image, target) })
+        }
         translate()
+    }
+
+    fun text(text: String) = mutable.update { it.copy(text = text, output = "") }
+
+    fun translateText() = run("Translating offline…") {
+        val current = mutable.value
+        if (current.ready && current.text.isNotBlank()) {
+            val result = infer(LiteRuntime.engine, current.target, listOf(current.text))
+            mutable.update { it.copy(output = result.lines.single()) }
+        }
     }
 
     fun checkPacks() {
@@ -177,7 +201,17 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
         val started = now()
         closePhoto()
         run("Opening photo…") {
-            val bitmap = withContext(Dispatchers.IO) { decodeOcrBitmap(app.contentResolver, uri, LiteImageEdge) }
+            val bitmap = withContext(Dispatchers.IO) {
+                try {
+                    decodeOcrBitmap(app.contentResolver, uri, LiteImageEdge * 3 / 2)
+                } catch (_: java.io.IOException) {
+                    throw UnreadablePhoto()
+                } catch (_: IllegalStateException) {
+                    throw UnreadablePhoto()
+                } catch (_: SecurityException) {
+                    throw UnreadablePhoto()
+                }
+            }
             recognizeAndTranslate(bitmap, started)
         }
     }
@@ -248,6 +282,10 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
         pendingDraw?.let { (expected, draw) -> if (expected == token) draw.complete(time) }
     }
 
+    fun photoDrawn(bitmap: Bitmap, time: Long) {
+        latestCapture?.let { if (it.bitmap === bitmap && it.photoDrawn < 0) it.photoDrawn = time }
+    }
+
     fun closePhoto() {
         generation++
         operation?.cancel()
@@ -263,7 +301,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
     private suspend fun infer(engine: MlKitEngine, target: LiteTarget, lines: List<String>) =
         withContext(Dispatchers.IO) { engine.translateInstalled(LiteInput(target, lines)) }
 
-    private fun stages() = LiteStages(previewMs, warmupDoneMs, warmupMs)
+    private fun stages() = LiteStages(previewMs, warmupDoneMs, warmupMs, processToPreviewMs = processToPreviewMs)
 
     fun benchmark() = run("Benchmark…") {
         val current = mutable.value
@@ -277,12 +315,14 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
                     ocrToTranslationMs = elapsed(it.ocrDone, it.translationDone),
                     translationToDrawMs = elapsed(it.translationDone, it.drawDone),
                     captureToDrawMs = elapsed(it.started, it.drawDone),
+                    captureToFreezeMs = elapsed(it.started, it.photoDrawn),
                     width = it.bitmap.width, height = it.bitmap.height,
                 ))
         }
         mutable.update { it.copy(rows = listOfNotNull(observed)) }
-        for (photo in if (bitmap == null) listOf(false) else listOf(true, false)) {
-            val backend = MlKitBackend()
+        val groups = if (bitmap == null) listOf(false to 4) else listOf(true to 4, true to 1, false to 4)
+        for ((photo, workers) in groups) {
+            val backend = MlKitBackend(workers)
             val engine = MlKitEngine(backend)
             try {
                 for (trial in 0..2) {
@@ -322,13 +362,14 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
                             translationToDrawMs = elapsed(translationDone, drawDone),
                             width = if (photo) bitmap?.width ?: -1 else -1,
                             height = if (photo) bitmap?.height ?: -1 else -1,
-                        ))
+                        ), workers)
                     mutable.update { it.copy(rows = it.rows + row) }
                 }
             } finally {
-                withContext(NonCancellable + Dispatchers.IO) { backend.reset() }
+                withContext(NonCancellable + Dispatchers.IO) { backend.close() }
             }
         }
+        mutable.update { it.copy(status = "") }
     }
 
     fun probe() = run("Checking system translation…") {
@@ -347,13 +388,21 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                mutable.update { it.copy(status = "Operation failed (${mlKitErrorCode(error)}). Check the packs or try again.") }
+                val code = mlKitErrorCode(error)
+                val status = when {
+                    error is UnreadablePhoto -> "Could not read the selected photo. Pick another image."
+                    code >= 0 -> "ML Kit error ($code). Check the offline packs or retry."
+                    else -> "Operation failed. Please retry."
+                }
+                mutable.update { it.copy(status = status) }
             } finally {
                 if (current == generation) mutable.update { it.copy(busy = false) }
             }
         }
     }
 }
+
+private class UnreadablePhoto : Exception()
 
 private fun now() = SystemClock.elapsedRealtime()
 private fun elapsed(start: Long, end: Long) = if (start >= 0 && end >= start) end - start else -1

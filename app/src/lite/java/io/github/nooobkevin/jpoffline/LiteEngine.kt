@@ -1,5 +1,7 @@
 package io.github.nooobkevin.jpoffline
 
+import kotlinx.coroutines.CancellationException
+
 internal enum class LanguagePack(val code: String, val label: String) {
     Japanese("ja", "日本語"), Chinese("zh", "簡體中文"),
 }
@@ -18,7 +20,7 @@ internal data class PackStatus(val stage: PackStage, val errorCode: Int? = null)
 internal fun packStatus(downloaded: Set<LanguagePack>, pack: LanguagePack) =
     PackStatus(if (pack in downloaded) PackStage.Ready else PackStage.Missing)
 
-internal fun downloadPack(
+internal suspend fun downloadPack(
     pack: LanguagePack,
     backend: LiteBackend,
     errorCode: (Exception) -> Int,
@@ -30,32 +32,33 @@ internal fun downloadPack(
         check(pack in backend.downloaded())
         update(PackStatus(PackStage.Ready))
     } catch (error: Exception) {
+        if (error is CancellationException) throw error
         update(PackStatus(PackStage.Failed, errorCode(error)))
     }
 }
 
 internal interface LiteBackend {
-    fun downloaded(): Set<LanguagePack>
-    fun download(pack: LanguagePack)
-    fun translate(target: LiteTarget, lines: List<String>): List<String>
+    suspend fun downloaded(): Set<LanguagePack>
+    suspend fun download(pack: LanguagePack)
+    suspend fun translate(target: LiteTarget, lines: List<String>): List<String>
 }
 
 internal data class LiteInput(val target: LiteTarget, val lines: List<String>)
 internal data class LiteResult(val lines: List<String>, val elapsedMs: Long)
-internal typealias LiteEngine = TranslationEngine<LiteTarget, Set<LanguagePack>, LiteInput, LiteResult>
+internal typealias LiteEngine = SuspendingTranslationEngine<LiteTarget, Set<LanguagePack>, LiteInput, LiteResult>
 
 internal class MlKitEngine(private val backend: LiteBackend) : LiteEngine {
     override val id = 1
     override fun supports(setup: LiteTarget) = true
-    override fun prepare(setup: LiteTarget): Set<LanguagePack> =
+    override suspend fun prepare(setup: LiteTarget): Set<LanguagePack> =
         backend.downloaded().intersect(setup.packs)
 
-    override fun translate(input: LiteInput): LiteResult {
+    override suspend fun translate(input: LiteInput): LiteResult {
         check(prepare(input.target).containsAll(input.target.packs)) { "Language packs are not ready." }
         return translateInstalled(input)
     }
 
-    fun translateInstalled(input: LiteInput): LiteResult {
+    suspend fun translateInstalled(input: LiteInput): LiteResult {
         val start = System.nanoTime()
         val unique = input.lines.filter(String::isNotBlank).distinct()
         val translated = backend.translate(input.target, unique)
@@ -77,6 +80,7 @@ internal data class LiteBenchmarkRow(
     val totalMs: Long,
     val ok: Boolean,
     val stages: LiteStages = LiteStages(),
+    val workers: Int = 4,
 )
 
 internal data class LiteStages(
@@ -89,20 +93,22 @@ internal data class LiteStages(
     val captureToDrawMs: Long = -1,
     val width: Int = -1,
     val height: Int = -1,
+    val processToPreviewMs: Long = -1,
+    val captureToFreezeMs: Long = -1,
 ) {
     fun numbers() = listOf(openToPreviewMs, warmupDoneMs, warmupMs, captureToOcrMs, ocrToTranslationMs,
-        translationToDrawMs, captureToDrawMs, width, height)
+        translationToDrawMs, captureToDrawMs, width, height, processToPreviewMs, captureToFreezeMs)
 }
 
 internal fun List<LiteBenchmarkRow>.liteTsv(): String = buildString {
     append("engine\ttarget\tphoto\ttrial\tunits\tocr_ms\ttranslation_ms\ttotal_ms\tok")
     append("\topen_to_preview_ms\twarmup_done_ms\twarmup_ms\tcapture_to_ocr_ms\tocr_to_translation_ms")
-    append("\ttranslation_to_draw_ms\tcapture_to_draw_ms\twidth_px\theight_px")
+    append("\ttranslation_to_draw_ms\tcapture_to_draw_ms\twidth_px\theight_px\tprocess_to_preview_ms\tcapture_to_freeze_ms\tworkers")
     for (row in this@liteTsv) {
         with(row) {
             append('\n')
             append((listOf(engine, target, if (photo) 1 else 0, trial, units, ocrMs, translationMs,
-                totalMs, if (ok) 1 else 0) + stages.numbers()).joinToString("\t"))
+                totalMs, if (ok) 1 else 0) + stages.numbers() + workers).joinToString("\t"))
         }
     }
 }

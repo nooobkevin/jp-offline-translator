@@ -92,7 +92,7 @@ internal data class NativeTranslation(
     val sink: NativeEngine.TokenSink,
 )
 
-internal class NativeEngine : TranslationEngine<NativeSetup, BackendStatus, NativeTranslation, InferenceStats> {
+internal class NativeEngine : BlockingTranslationEngine<NativeSetup, BackendStatus, NativeTranslation, InferenceStats> {
     override val id = 0
     override fun supports(setup: NativeSetup): Boolean = setup.path.isNotBlank()
 
