@@ -100,6 +100,7 @@ class FullDeviceTestTest {
                     timings = metrics.timings.copy(gpuPrefillWaitMs = 800.0, gpuDecodeWaitMs = 400.0))
                 8 -> metrics.copy(fallback = FallbackReason.from(BackendStatus.Cpu("Unexpected $fakePath $fakeOcr")),
                     outcome = RunOutcome.ERROR, image = null)
+                12 -> metrics.copy(load = metrics.load.copy(cacheStatus = RepackCacheStatus.HIT))
                 else -> metrics
             })
         })
@@ -136,8 +137,10 @@ class FullDeviceTestTest {
         assertEquals("800.00", cell(7, "GPU prefill wait ms"))
         assertEquals("400.00", cell(7, "GPU decode wait ms"))
         assertEquals("benchmark", cell(9, "scope"))
+        assertEquals("cold", cell(9, "Trial"))
         assertEquals("off", cell(11, "Requested CPU repack"))
         assertEquals("on", cell(12, "Requested CPU repack"))
+        assertEquals("cold (cache hit)", cell(12, "Trial"))
         assertEquals("畫面卡頓（錯過 3 幀）", cell(14, JANK_HEADER))
         for (index in 9..14) {
             assertTrue(cell(index, "Requested settings").startsWith(

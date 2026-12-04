@@ -89,6 +89,11 @@ internal fun runFullDeviceTest(
 internal data class FullDeviceTestRow(val step: FullDeviceTestStep, val metrics: RunMetrics) {
     private fun observedTrial(): String {
         val status = metrics.load.cacheStatus
+        if (step.scope == DeviceTestScope.BENCHMARK && step.reload &&
+            step.config.backend == BackendPreference.CPU && step.config.extraCpuBuffers &&
+            status == RepackCacheStatus.HIT) {
+            return "${step.trialLabel} (cache hit)"
+        }
         if (step.cacheTrial == null || status == null) return step.trialLabel
         if (step.cacheTrial == DeviceTestCacheTrial.OPEN && status == RepackCacheStatus.MISS) {
             return "first open (cache miss)"

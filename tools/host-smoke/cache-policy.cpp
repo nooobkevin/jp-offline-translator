@@ -43,8 +43,14 @@ int main(int argc, char **argv) {
         fs::create_directory(directory);
         std::ofstream(model) << "synthetic model identity";
         std::ofstream(directory / "weights-0.tmp") << "interrupted publish";
+        std::ofstream(directory / "weights-1") << "stale slot";
+        std::ofstream(directory / "weights-15") << "stale slot";
+        std::ofstream(directory / "unrelated") << "keep";
         check(directory, model, "miss");
         require(!fs::exists(directory / "weights-0.tmp"), "temporary payload was not cleaned");
+        require(!fs::exists(directory / "weights-1") && !fs::exists(directory / "weights-15"),
+                "unused higher slots were not cleaned");
+        require(fs::exists(directory / "unrelated"), "unrelated cache file was removed");
         check(directory, model, "hit");
         {
             std::fstream payload(directory / "weights-0", std::ios::binary | std::ios::in | std::ios::out);
@@ -58,8 +64,12 @@ int main(int argc, char **argv) {
         check(directory, model, "invalid", "CPU_KLEIDIAI", 8192);
         std::ofstream(model, std::ios::app) << "changed";
         check(directory, model, "invalid", "CPU_KLEIDIAI", 8192);
-        setenv("GGML_TOTAL_THREADS", "123", 1);
-        check(directory, model, "invalid", "CPU_KLEIDIAI", 8192);
+        for (const char *name : {"GGML_KLEIDIAI_SME", "GGML_TOTAL_THREADS", "GGML_KLEIDIAI_CHUNK_MULTIPLIER"}) {
+            const auto *old = std::getenv(name);
+            setenv(name, old && std::strcmp(old, "123") == 0 ? "124" : "123", 1);
+            check(directory, model, "invalid", "CPU_KLEIDIAI", 8192);
+            check(directory, model, "hit", "CPU_KLEIDIAI", 8192);
+        }
         {
             const auto overflow = root / "low-disk";
             fs::create_directory(overflow);
@@ -68,7 +78,7 @@ int main(int argc, char **argv) {
             check(overflow, model, "disabled", "CPU_REPACK", size_t(space.f_bavail) * space.f_frsize);
             require(!fs::exists(overflow / "weights-0.tmp"), "low disk attempted to publish");
         }
-        std::cout << "PASS: miss/hit, interrupted temp, checksum fallback, backend/layout/model/CPU policy and low disk\n";
+        std::cout << "PASS: miss/hit, interrupted temp, stale slots, checksum fallback, backend/layout/model/CPU policy and low disk\n";
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;
