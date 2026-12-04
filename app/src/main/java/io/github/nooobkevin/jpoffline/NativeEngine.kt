@@ -140,7 +140,8 @@ internal class NativeEngine {
         nativePromptFits(start(), prompt.body.encodeToByteArray(), prompt.prefix.encodeToByteArray(), prompt.cap)
 
     fun prepareLines(prefix: String, config: RunConfig) = with(config.tuning) {
-        nativePrepareLines(start(), prefix.encodeToByteArray(), config.threads, batchThreads, microbatch, bigCores, flashAuto)
+        nativePrepareLines(start(), prefix.encodeToByteArray(), config.threads, batchThreads,
+            microbatch, bigCores, flashAuto, config.imageInference.width)
     }
 
     fun discardLines() {
@@ -211,7 +212,7 @@ internal class NativeEngine {
 
     private external fun nativePrepareLines(
         handle: Long, prefix: ByteArray, threads: Int, batchThreads: Int, microbatch: Int,
-        bigCores: Boolean, flashAuto: Boolean,
+        bigCores: Boolean, flashAuto: Boolean, width: Int,
     )
     private external fun nativeDiscardLines(handle: Long)
     private external fun nativeTranslateLines(

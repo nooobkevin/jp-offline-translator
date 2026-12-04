@@ -281,11 +281,11 @@ int leaflet(Inference &engine, const std::vector<std::string> &lines, int repeat
             } else {
                 if (profile.overlap) {
                     auto task = std::async(std::launch::async, ocr, image);
-                    engine.prepare_line_prefix(prefix, profile.decode, config);
+                    engine.prepare_line_prefix(prefix, profile.decode, config, profile.width);
                     ocr_ms = task.get();
                 } else if (profile.run_ocr) {
                     ocr_ms = ocr(image);
-                    engine.prepare_line_prefix(prefix, profile.decode, config);
+                    engine.prepare_line_prefix(prefix, profile.decode, config, profile.width);
                 }
                 for (size_t offset = 0; offset < lines.size();) {
                     std::vector<std::string> group;
@@ -403,8 +403,19 @@ int main(int argc, char **argv) {
     }
     Inference engine;
     engine.load(argv[1], true, nullptr, threads, LLAMA_LOAD_MODE_MMAP, true);
-    if (argc == 4) return margins(engine, receipt, argv[3]);
     const std::string experiment = argv[3];
+    if (experiment == "--check-wide-prefix" && argc == 4) {
+        constexpr int width = 16;
+        const CpuTuning wide_tuning{4, 512, false, false, true};
+        engine.prepare_line_prefix(prefix, threads, wide_tuning, width);
+        const auto prepared = engine.translate_lines({seven[0], seven[1]}, prefix, {1, 1}, threads, wide_tuning,
+            true, nullptr, nullptr, width);
+        if (prepared.setup_ms != 0 || prepared.prepared_ms <= 0 ||
+            !prepared.results[0].hit_limit || !prepared.results[1].hit_limit) return 1;
+        std::cout << "PASS: width-16 prefix reused without context rebuild; " << engine.cpu_settings(true) << '\n';
+        return 0;
+    }
+    if (argc == 4) return margins(engine, receipt, argv[3]);
     if (argc >= 5 && (experiment == "--leaflet" || experiment == "--leaflet-one-group") && std::stoi(argv[4]) > 0) {
         return leaflet(engine, receipt, std::stoi(argv[4]), argc == 6 ? argv[5] : nullptr, experiment == "--leaflet-one-group");
     }
@@ -443,10 +454,10 @@ int main(int argc, char **argv) {
                 } else {
                     if (mode == 4) {
                         ocr_ms = ocr(argv[3]);
-                        engine.prepare_line_prefix(prefix, threads, tuning);
+                        engine.prepare_line_prefix(prefix, threads, tuning, 8);
                     } else if (mode == 5) {
                         auto task = std::async(std::launch::async, ocr, argv[3]);
-                        engine.prepare_line_prefix(prefix, threads, tuning);
+                        engine.prepare_line_prefix(prefix, threads, tuning, 8);
                         ocr_ms = task.get();
                     }
                     for (size_t start = 0; start < lines.size(); start += 8) {
@@ -505,7 +516,7 @@ int main(int argc, char **argv) {
         failures += !reference.results[0].hit_limit || distance(reference.results[1], neighbour.results[1]) != 0 ||
             distance(reference.results[1], reordered.results[0]) != 0;
     }
-    engine.prepare_line_prefix(prefix, threads, tuning);
+    engine.prepare_line_prefix(prefix, threads, tuning, 8);
     const auto fallback = engine.translate_lines({seven[0]}, "Translate to English:\n\n", {16}, threads, tuning, true);
     const auto clean = engine.translate_lines({seven[0]}, "Translate to English:\n\n", {16}, threads, tuning, true);
     failures += fallback.prepared_ms != 0 || distance(fallback.results[0], clean.results[0]) != 0;
