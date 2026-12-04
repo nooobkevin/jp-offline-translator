@@ -8,6 +8,8 @@ internal data class OcrLine(
     val top: Int,
     val bottom: Int,
     val region: ImageQuad? = null,
+    val block: Int? = null,
+    val sourceRows: Int = 1,
 )
 
 internal fun orderOcrLines(lines: List<OcrLine>): List<OcrLine> {

@@ -94,6 +94,28 @@ class BenchmarkComparisonTest {
         assertEquals("畫面卡頓（錯過 3 幀）", warm[headers.indexOf(JANK_HEADER)])
         assertEquals("ok", warm[headers.indexOf("Result")])
         assertFalse(ComparisonResult(rows, detailed = false).copyText().contains("Decode p50 ms"))
-        println("ROUND_D_SAMPLE_BEGIN\n$block\nROUND_D_SAMPLE_END")
+        val state = TranslatorState(lastMetrics = rows.first().metrics.copy(wallMs = 99999.0),
+            comparison = ComparisonResult(rows, detailed = true))
+        assertEquals(block, state.comparison?.copyText())
+        assertFalse(block.contains("99999.00"))
+    }
+
+    @Test fun failedTrialRecordsErrorAndContinuesButCancellationIsNotSwallowed() {
+        val plan = comparisonPlan().take(3)
+        val completed = mutableListOf<RunOutcome>()
+        var restored = false
+        assertThrows(CancellationException::class.java) {
+            runComparisonPlan(plan, {}, { step ->
+                completed += comparisonAttempt(onFailure = { RunOutcome.ERROR }) {
+                    when (step.trial) {
+                        BenchmarkTrial.COLD -> throw java.io.IOException()
+                        BenchmarkTrial.WARM_FIRST -> RunOutcome.OK
+                        BenchmarkTrial.WARM_SECOND -> throw CancellationException()
+                    }
+                }
+            }, { restored = true })
+        }
+        assertEquals(listOf(RunOutcome.ERROR, RunOutcome.OK), completed)
+        assertTrue(restored)
     }
 }

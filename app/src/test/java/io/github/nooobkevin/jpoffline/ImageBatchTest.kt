@@ -9,8 +9,8 @@ class ImageBatchTest {
     @Test
     fun keepsNumericPricesDatesIdsAndSymbolsWithoutSkippingWords() {
         val keep = listOf("１２：３０", "￥1,100", " −￥300 ", "2026年12月3日 16:51", "AB-381", "#ab-381",
-            "2026-12-03T16:51", "100円", "USD 12.50", "¥€+$=-", "%")
-        val translate = listOf("Gate A", "電話 1234", "商品点数 10点", "領収書", "ミルク　￥288")
+            "2026-12-03T16:51", "100円", "USD 12.50", "¥€+$=-", "%", "Gate A", "12:00–14:30")
+        val translate = listOf("案内 A", "電話 1234", "商品点数 10点", "領収書", "ミルク　￥288")
         keep.forEach { assertTrue(it, skipImageLine(it)) }
         translate.forEach { assertFalse(it, skipImageLine(it)) }
     }
@@ -21,6 +21,7 @@ class ImageBatchTest {
         assertEquals(48, imageTokenCap("駅".repeat(20)))
         assertEquals(imageTokenCap("駅".repeat(20)), imageTokenCap("𠮷".repeat(20)))
         assertEquals(512, imageTokenCap("駅".repeat(1_000)))
+        assertEquals(38, imageTokenCap("駅".repeat(20), Language.SimplifiedChinese))
     }
 
     @Test

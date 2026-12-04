@@ -239,7 +239,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             recognizer.close()
         }
         checkCancelled()
-        val lines = orderOcrLines(result.textBlocks.flatMap { it.lines }.map { line ->
+        val rawLines = result.textBlocks.flatMapIndexed { block, recognizedBlock -> recognizedBlock.lines.map { line ->
             val box = line.boundingBox
             val bounds = box?.let {
                 ImageRect(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat())
@@ -251,8 +251,10 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                 box?.top ?: corners.minOfOrNull { it.y.toInt() } ?: 0,
                 box?.bottom ?: corners.maxOfOrNull { it.y.toInt() } ?: 0,
                 overlayRegion(bounds, corners),
+                block,
             )
-        })
+        } }
+        val lines = layoutOcr(rawLines, bitmap.imageSize).map(OcrUnit::line)
         val recognized = OcrImage(bitmap, lines)
         val hasModel = modelFile() != null
         Log.i("JPTranslator", "OCR: wall_ms=${SystemClock.elapsedRealtime() - start} lines=${lines.size}")
@@ -385,7 +387,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             },
         )
         metrics?.image = ImageCounts(completed.size, result.initialRequests + result.fallbackRequests,
-            result.fallbackRows, result.keptOriginal, plan.parts.size)
+            result.fallbackRows, result.keptOriginal, plan.parts.keys.sumOf { lines[it].sourceRows })
         display()
         val elapsed = SystemClock.elapsedRealtime() - start
         val loads = engine.completedLoads - loadsBefore
@@ -427,11 +429,11 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                         progress = rows.size.toFloat() / plan.size) }
                     val (_, metrics) = measureRun(Screen.Benchmark, step.config, input.metricsOptions,
                         comparison = true, reload = step.trial == BenchmarkTrial.COLD) { collector ->
-                        try {
-                            benchmarkOnce(step.config, collector, log = false)
-                        } catch (_: IllegalStateException) {
+                        comparisonAttempt(onFailure = {
                             checkCancelled()
                             RunOutcome.ERROR
+                        }) {
+                            benchmarkOnce(step.config, collector, log = false)
                         }
                     }
                     rows += ComparisonRow(device, step, checkNotNull(metrics))
@@ -440,11 +442,9 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                     update { it.copy(restoringComparison = true, status = "Restoring your backend…", progress = null) }
                     ResidentInference.prepareRestore(operationOwner)
                     engine.close()
-                    restored = try {
+                    restored = comparisonAttempt(onFailure = { false }) {
                         if (modelFile() != null) load(input.runConfig)
                         true
-                    } catch (_: IllegalStateException) {
-                        false
                     }
                 })
             } catch (_: CancellationException) {
@@ -520,7 +520,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             runCatching { memorySnapshot() }.getOrNull(),
             outcome, collector.image, collector.decodeSummary(), thermalBefore, thermalAfter,
         )
-        if (options.enabled) {
+        if (options.enabled && !comparison) {
             update { it.copy(lastMetrics = metrics) }
             Log.i("JPTranslator", metrics.copyText(options.detailed))
         }

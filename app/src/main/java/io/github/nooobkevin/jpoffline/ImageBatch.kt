@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.text.Normalizer
 
 private val symbolsAndNumbers = Regex("""[\p{N}\p{P}\p{S}\p{IsWhite_Space}]+""")
+private val latinOnly = Regex("""(?=.*\p{IsLatin})[\p{IsLatin}\p{M}\p{N}\p{P}\p{S}\p{IsWhite_Space}]+""")
 private val identifier = Regex("""#?(?=[a-z0-9._/#-]*\d)[a-z0-9]+(?:[._/#-][a-z0-9]+)*""", RegexOption.IGNORE_CASE)
 private val dateOrTime = Regex(
     """(?:(?:\d{2,4}年\s*)?\d{1,2}月\s*\d{1,2}日|\d{2,4}[-./]\d{1,2}[-./]\d{1,2})(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?""",
@@ -25,11 +26,13 @@ internal fun skipImageLine(text: String): Boolean {
     val normalized = Normalizer.normalize(text.trim(), Normalizer.Form.NFKC)
     return normalized.isEmpty() || symbolsAndNumbers.matches(normalized) ||
         identifier.matches(normalized) || dateOrTime.matches(normalized) ||
-        currencyWithUnit.matches(normalized)
+        currencyWithUnit.matches(normalized) || latinOnly.matches(normalized)
 }
 
-internal fun imageTokenCap(text: String): Int =
-    (8 + 2 * text.codePointCount(0, text.length).coerceAtMost(252)).coerceAtLeast(16)
+internal fun imageTokenCap(text: String, target: Language = Language.English): Int {
+    val length = text.codePointCount(0, text.length).coerceAtMost(252)
+    return (8 + if (target.chineseName == null) 2 * length else (3 * length + 1) / 2).coerceAtLeast(16)
+}
 
 internal fun visibleFirst(lines: List<OcrLine>, viewport: ImageRect?): List<Int> =
     if (viewport == null) lines.indices.toList()
@@ -159,7 +162,7 @@ private fun batchPrompt(
     val input = batch.mapIndexed { index, text ->
         "${index + 1}. ${if (mode == ImagePromptMode.Delimiters) text.replace('|', '｜') else text}"
     }.joinToString(separator)
-    val cap = batch.sumOf { imageTokenCap(it) + 4 }.coerceAtMost(2048)
+    val cap = batch.sumOf { imageTokenCap(it, target) + 4 }.coerceAtMost(2048)
     val terminology = terminologyBlock(glossary, target)
     val numbered = if (zh != null) "保留所有行号，逐行翻译，不要合并或添加行。" else
         "Keep all line numbers. Translate each line without adding or merging lines."
@@ -238,7 +241,7 @@ internal fun runImageBatches(
         val prefix = if (terminology.isEmpty()) template.prompt("") else terminology.substringBefore('\n') + "\n"
         val body = if (terminology.isEmpty()) source else terminology.removePrefix(prefix) + template.prompt(source)
         fallbackRequests++
-        val hitLimit = translate(ImagePrompt(prefix, body, imageTokenCap(source))) { bytes.write(it) }
+        val hitLimit = translate(ImagePrompt(prefix, body, imageTokenCap(source, target))) { bytes.write(it) }
         limited = limited || hitLimit
         val output = bytes.toString(Charsets.UTF_8.name()).trim()
         if (!hitLimit && output.isNotBlank() && '\n' !in output && preservesNumbers(source, output)) {

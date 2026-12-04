@@ -14,7 +14,7 @@ orchestrate="$(realpath -m "$repo_dir/../hymt-android-orchestrate")"
 output="$(realpath -m "${JP_EVIDENCE_DIR:-$orchestrate/evidence-overnight/a}")"
 fixtures="$(realpath "$JP_FIXTURES_DIR")"
 if [[ ( "$output" != "$orchestrate/evidence-overnight/"* && "$output" != "$orchestrate/evidence-round-c/"* &&
-        "$output" != "$orchestrate/evidence-round-c-followup/"* ) ||
+        "$output" != "$orchestrate/evidence-round-c-followup/"* && "$output" != "$orchestrate/evidence-round-e/"* ) ||
       "$fixtures" == "$repo_dir" || "$fixtures" == "$repo_dir/"* ||
       ! -f "${GGUF_PATH:-}" ]]; then
     echo "Use a private fixture directory outside the repo, offline evidence storage, and a local GGUF." >&2
@@ -36,8 +36,9 @@ while IFS= read -r -d '' image; do
     hash="$(sha256sum < "$image" | cut -d ' ' -f1)"
     if [[ ! -s "$cache" || ! -f "$output/ocr/$id.sha256" ||
           "$(< "$output/ocr/$id.sha256")" != "$hash" || "${JP_REFRESH_OCR:-0}" == 1 ]]; then
-        tesseract "$image" stdout -l jpn+eng --psm 6 > "$work/ocr.txt" 2> "$output/ocr/$id.stderr"
+        tesseract "$image" "$work/ocr" -l jpn+eng --psm 6 txt tsv 2> "$output/ocr/$id.stderr"
         mv -- "$work/ocr.txt" "$cache"
+        mv -- "$work/ocr.tsv" "$output/ocr/$id.tsv"
         printf '%s\n' "$hash" > "$output/ocr/$id.sha256"
     fi
     printf '%s\n' "$cache" >> "$work/inputs.txt"
@@ -48,7 +49,7 @@ if (( count == 0 )); then
 fi
 
 source_dir="$repo_dir/app/src/main/java/io/github/nooobkevin/jpoffline"
-kotlinc "$source_dir"/{ImageBatch,ImageTranslation,OverlayGeometry,ReceiptGlossary,TranslationText}.kt \
+kotlinc "$source_dir"/{ImageBatch,ImageTranslation,OcrLayout,OverlayGeometry,ReceiptGlossary,TranslationText}.kt \
     "$smoke_dir/Regression.kt" -include-runtime -d "$work/regression.jar"
 build_dir="${HOST_SMOKE_BUILD_DIR:-$output/host-build}"
 cmake -S "$smoke_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release > "$work/build.log" 2>&1 ||

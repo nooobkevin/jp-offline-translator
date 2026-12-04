@@ -1,5 +1,18 @@
 package io.github.nooobkevin.jpoffline
 
+import java.util.concurrent.CancellationException
+
+internal inline fun <Result> comparisonAttempt(
+    onFailure: () -> Result,
+    action: () -> Result,
+): Result = try {
+    action()
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (_: Exception) {
+    onFailure()
+}
+
 internal enum class BenchmarkTrial(val label: String) { COLD("cold"), WARM_FIRST("warm 1/2"), WARM_SECOND("warm 2/2") }
 
 internal data class BenchmarkStep(val config: RunConfig, val trial: BenchmarkTrial) {
