@@ -10,6 +10,27 @@ class ParagraphsTest {
         return OcrLine(text, left, top, top + height, rect.quad(), block)
     }
 
+    private fun assertWrapped(first: String, second: String) {
+        val paragraph = groupParagraphs(listOf(row(first, 10, 10, 120), row(second, 10, 34, 120))).single()
+        assertEquals(first + second, paragraph.line.text)
+        assertEquals(listOf(0, 1), paragraph.rows)
+    }
+
+    @Test fun wrapsCapacityCounter() = assertWrapped("定員は20", "名です")
+
+    @Test fun wrapsVenueOrdinal() = assertWrapped("第3", "会場")
+
+    @Test fun wrapsTimeBeforeMinutesSeparator() = assertWrapped("営業時間は10", ":30")
+
+    @Test fun wrapsMuseumName() = assertWrapped("東京国立", "博物館")
+
+    @Test fun wrapsInquiriesDesk() = assertWrapped("お問い合わせ", "受付")
+
+    @Test fun counterContinuationDoesNotJoinAcrossAReceiptAmount() {
+        val source = listOf(row("合計 ¥20", 10, 10, 120), row("名です", 10, 34, 120))
+        assertEquals(source.map(OcrLine::text), groupParagraphs(source).map { it.line.text })
+    }
+
     @Test fun horizontalWrapUsesOneUnitAndMapsTranslationToOriginalRowsInReadingOrder() {
         val source = listOf(
             row("営業しています。", 10, 48, 132),

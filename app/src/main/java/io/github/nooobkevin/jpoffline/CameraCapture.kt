@@ -76,6 +76,8 @@ internal data class CameraControls(
 
 internal data class CameraAnalysisFrame(val image: ImageProxy, val bufferToView: Matrix, val viewport: ImageSize)
 
+private const val LiveAnalysisSettleMs = 250L
+
 @Composable
 internal fun CameraPreview(
     immersive: Boolean = false,
@@ -129,9 +131,9 @@ internal fun CameraPreview(
         val lifecycle = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) pauseAnalysis()
         }
-        if (analysis != null) {
-            owner.lifecycle.addObserver(lifecycle)
-            analysis.setAnalyzer(main) { image ->
+        val startAnalysis = Runnable {
+            if (!active.get() || !streaming) return@Runnable
+            analysis?.setAnalyzer(main) { image ->
                 val sink = analyze
                 val sensorToView = if (streaming && !capturing && active.get()) view.sensorToViewTransform else null
                 val bufferToSensor = Matrix()
@@ -145,7 +147,14 @@ internal fun CameraPreview(
                 }
             }
         }
-        val stream = Observer<PreviewView.StreamState> { streaming = it == PreviewView.StreamState.STREAMING }
+        if (analysis != null) owner.lifecycle.addObserver(lifecycle)
+        val stream = Observer<PreviewView.StreamState> {
+            streaming = it == PreviewView.StreamState.STREAMING
+            if (analysis != null) {
+                view.removeCallbacks(startAnalysis)
+                if (streaming) view.postDelayed(startAnalysis, LiveAnalysisSettleMs) else analysis.clearAnalyzer()
+            }
+        }
         val torch = Observer<Int> { torchOn = it == androidx.camera.core.TorchState.ON }
         view.previewStreamState.observe(owner, stream)
         var bound: ProcessCameraProvider? = null
@@ -185,6 +194,7 @@ internal fun CameraPreview(
             view.previewStreamState.removeObserver(stream)
             if (immersive) cameraInstance?.cameraInfo?.torchState?.removeObserver(torch)
             if (analysis != null) {
+                view.removeCallbacks(startAnalysis)
                 analysis.clearAnalyzer()
                 owner.lifecycle.removeObserver(lifecycle)
                 pauseAnalysis()

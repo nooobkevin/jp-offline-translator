@@ -16,6 +16,12 @@ private const val ValueUnit = """(?:円|時|分|秒|個|本|枚|人|点|[％%]|k
 private val valueEnd = Regex("""[0-9０-９]\s*(?:$ValueUnit)?(?:\s*(?:[（(]税込[）)]|税込))?$""")
 private val standaloneValue = Regex("""^[￥¥$€£＋+]?[0-9０-９][0-9０-９.,，．:/：／\-－ー ]*(?:$ValueUnit|税込)?$""")
 private val unitStart = Regex("""^$ValueUnit(?![A-Za-z])""")
+private val counterContinuation = Regex("""^(?:名|台|冊|匹|歳|号)(?:$|です|でした|まで|[、。])""")
+private val minuteContinuation = Regex("""^[:：][0-5０-５][0-9０-９](?![0-9０-９])""")
+private val hourEnd = Regex("""(?:^|[^0-9０-９])(?:[01０１]?[0-9０-９]|[2２][0-3０-３])$""")
+private val ordinalEnd = Regex("""第[0-9０-９]+$""")
+private val ordinalContinuation = Regex("""^(?:会場|章|節|条|回|部|号)(?![0-9０-９])""")
+private val currencyAmountEnd = Regex("""[￥¥$€£]\s*[0-9０-９][0-9０-９,，.．]*$""")
 private val proseTail = Regex("""(?:は|が|を|に|で|の|へ|と|も|て|まで|から|ます|です)$""")
 private val taxContinuation = Regex("""(?i)^(?:tax(?:es)? (?:not )?(?:included|excluded)|(?:including|excluding) tax)\b""")
 
@@ -35,6 +41,14 @@ private fun shortLabel(text: String): Boolean {
     return label.isNotEmpty() && label.length <= 10 && label.all(Char::isJapanese) &&
         label.none { it in "、。？！「」『』" } && !proseTail.containsMatchIn(label)
 }
+
+private fun textContinuation(before: String, after: String): Boolean =
+    (before.last().isDigit() && !standaloneValue.matches(before) && !currencyAmountEnd.containsMatchIn(before) &&
+        (counterContinuation.containsMatchIn(after) ||
+            (hourEnd.containsMatchIn(before) && minuteContinuation.containsMatchIn(after)) ||
+            (ordinalEnd.containsMatchIn(before) && ordinalContinuation.containsMatchIn(after)))) ||
+        (before.endsWith("東京国立") && after.startsWith("博物館")) ||
+        (before.endsWith("お問い合わせ") && after.startsWith("受付"))
 
 private fun joinRows(before: String, after: String): String {
     val end = before.last()
@@ -72,6 +86,7 @@ private fun appendable(first: ParagraphRow, last: ParagraphRow, next: ParagraphR
     if (before.last() in terminal || listPrefix.containsMatchIn(after)) return false
     if (numericWrap(before, after)) return true
     if (listPrefix.containsMatchIn(before)) return false
+    if (textContinuation(before, after)) return true
     if (valueEnd.containsMatchIn(before) &&
         !(before.first().isLatinLetter() && taxContinuation.containsMatchIn(after))) return false
     return columnFragment || !shortLabel(before) || !shortLabel(after)
