@@ -33,9 +33,7 @@ class LiteEngineTest {
 
     @Test fun firstSupportingEngineWins() {
         val mlKit = MlKitEngine(Backend())
-        val notSupported = object : LiteEngine by mlKit {
-            override fun supports(setup: LiteTarget) = false
-        }
+        val notSupported = BergamotEngine()
         assertSame(mlKit, selectTranslationEngine(listOf(notSupported, mlKit), LiteTarget.Chinese))
         assertNull(selectTranslationEngine(listOf(notSupported), LiteTarget.English))
     }
