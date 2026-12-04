@@ -12,6 +12,7 @@ private val currencyWithUnit =
     Regex("""(?:JPY|USD|EUR)\s*[+\-−]?\d[\d,.]*|[+\-−]?\d[\d,.]*\s*(?:円|JPY|USD|EUR)""", RegexOption.IGNORE_CASE)
 private val detachedAmount = Regex("""[\s　]+[+\-−]?(?:[￥¥$€£]\s*[0-9０-９][0-9０-９,.，．]*|[0-9０-９][0-9０-９,.，．]*円)$""")
 private val numberedRow = Regex("""(\d{1,3})(?:[.、:．：][ \t]*|[ \t]+)(.+)""")
+private val numberedRowPrefix = Regex("""\d{1,3}(?:[.、:．： \t].*)?""")
 private val whitespace = Regex("\\s+")
 private val spelledJapaneseNumber = Regex("[〇零一二三四五六七八九十百千万億兆]")
 
@@ -81,7 +82,7 @@ internal class ImageBatchReader(
 ) {
     private val pending = ByteArrayOutputStream()
     private val seen = BooleanArray(sources.size)
-    private val valid = BooleanArray(sources.size)
+    private val validated = linkedMapOf<Int, String>()
     private var previous: Int? = null
 
     fun accept(bytes: ByteArray) {
@@ -91,8 +92,14 @@ internal class ImageBatchReader(
     }
 
     fun finish(hitLimit: Boolean): List<Int> {
-        if (!hitLimit) readRow()
-        return valid.indices.filterNot { valid[it] }
+        if (hitLimit) {
+            val tail = pending.toString(Charsets.UTF_8.name()).trim()
+            if (tail.isNotEmpty() && !numberedRowPrefix.matches(tail)) invalidatePrevious()
+        } else {
+            readRow()
+        }
+        validated.forEach(emit)
+        return sources.indices.filterNot(validated::containsKey)
     }
 
     private fun readRow() {
@@ -103,15 +110,22 @@ internal class ImageBatchReader(
         val text = match?.groupValues?.get(2)?.trim().orEmpty()
         val index = match?.groupValues?.get(1)?.toIntOrNull()?.minus(1)
         if (index == null) {
-            previous?.let { valid[it] = false }
-            previous = null
+            invalidatePrevious()
             return
         }
         if (index !in sources.indices) return
         previous = index
-        valid[index] = !seen[index] && text.isNotBlank() && preservesNumbers(sources[index], text)
+        if (!seen[index] && text.isNotBlank() && preservesNumbers(sources[index], text)) {
+            validated[index] = text
+        } else {
+            validated.remove(index)
+        }
         seen[index] = true
-        if (valid[index]) emit(index, text)
+    }
+
+    private fun invalidatePrevious() {
+        previous?.let { validated.remove(it) }
+        previous = null
     }
 }
 

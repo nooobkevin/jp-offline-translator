@@ -54,4 +54,86 @@ class BackendSelectionTest {
         }
         assertNull(selection.actual)
     }
+
+    @Test fun firstGpuDecodeFallsBackOnceAndDiscardsPartialGpuOutput() {
+        val selection = BackendSelection()
+        val events = mutableListOf<String>()
+        val reason = BackendStatus.Cpu("Decode failed")
+        val sink = mutableListOf<String>()
+        var decodes = 0
+        val emitted = selection.run {
+            load("model", BackendPreference.GPU, false, { false }, { error("Unexpected CPU load") }, { "Vulkan" })
+            translate(
+                isCancelled = { false },
+                unload = { events += "unload" },
+                loadCpu = { events += "CPU: $it" },
+                onCpuFallback = { status ->
+                    assertEquals(reason, status)
+                    assertEquals(reason, actual)
+                    events += "status"
+                },
+                sink = { sink += it.decodeToString() },
+            ) { emit ->
+                if (++decodes == 1) {
+                    emit("discard".encodeToByteArray())
+                    error("Decode failed")
+                }
+                events += "retry"
+                emit("CPU output".encodeToByteArray())
+                "result"
+            }
+        }
+        assertEquals("result", emitted)
+        assertEquals(2, decodes)
+        assertEquals(listOf("unload", "CPU: model", "status", "retry"), events)
+        assertEquals(listOf("CPU output"), sink)
+        assertEquals(reason, selection.load("model", BackendPreference.GPU, false, { false },
+            { error("Fallback not cached") }, { error("Fallback not cached") }))
+        assertEquals(BackendStatus.Vulkan("Vulkan"), selection.load("model", BackendPreference.GPU, true, { false },
+            { error("Unexpected CPU load") }, { "Vulkan" }))
+    }
+
+    @Test fun cancelledFirstGpuDecodeDoesNotFallBackOrPublishPartialOutput() {
+        val selection = BackendSelection()
+        var cancelled = false
+        selection.load("model", BackendPreference.GPU, false, { false }, { error("Unexpected CPU load") }, { "Vulkan" })
+        assertThrows(IllegalStateException::class.java) {
+            selection.translate({ cancelled }, ::unexpected, { unexpected() }, { unexpected() }, { unexpected() }) { emit ->
+                emit("discard".encodeToByteArray())
+                cancelled = true
+                error("Cancelled.")
+            }
+        }
+        assertEquals(BackendStatus.Vulkan("Vulkan"), selection.actual)
+    }
+
+    @Test fun aLaterGpuDecodeFailureIsNotRetried() {
+        val selection = BackendSelection()
+        val sink = mutableListOf<String>()
+        selection.load("model", BackendPreference.GPU, false, { false }, { error("Unexpected CPU load") }, { "Vulkan" })
+        selection.translate({ false }, ::unexpected, { unexpected() }, { unexpected() }, { sink += it.decodeToString() }) {
+            it("GPU output".encodeToByteArray())
+        }
+        assertEquals(listOf("GPU output"), sink)
+        assertThrows(IllegalStateException::class.java) {
+            selection.translate({ false }, ::unexpected, { unexpected() }, { unexpected() }, { unexpected() }) {
+                error("Later decode failed")
+            }
+        }
+        assertEquals(BackendStatus.Vulkan("Vulkan"), selection.actual)
+    }
+
+    @Test fun unavailableBackendPickerDoesNotRunAnySwitchSideEffects() {
+        var switches = 0
+        val idle = TranslatorState(backendPreference = BackendPreference.CPU)
+        val switch = { switches++; Unit }
+        idle.copy(busy = true).changeBackendIfIdle(BackendPreference.GPU, switch)
+        idle.copy(backendSwitching = true).changeBackendIfIdle(BackendPreference.GPU, switch)
+        idle.changeBackendIfIdle(BackendPreference.CPU, switch)
+        assertEquals(0, switches)
+        idle.changeBackendIfIdle(BackendPreference.GPU, switch)
+        assertEquals(1, switches)
+    }
+
+    private fun unexpected(): Nothing = throw AssertionError("Unexpected fallback or output")
 }

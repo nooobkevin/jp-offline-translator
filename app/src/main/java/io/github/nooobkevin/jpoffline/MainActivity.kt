@@ -105,6 +105,20 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
+internal fun BackendPicker(state: TranslatorState, onPick: (BackendPreference) -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        BackendPreference.entries.forEach { preference ->
+            FilterChip(
+                selected = state.backendPreference == preference,
+                enabled = state.backendPickerEnabled,
+                onClick = { onPick(preference) },
+                label = { Text(if (preference == BackendPreference.GPU) "GPU (experimental)" else "CPU") },
+            )
+        }
+    }
+}
+
+@Composable
 private fun TranslatorScreen(translator: TranslatorModel) {
     val state by translator.state.collectAsStateWithLifecycle()
     var imageViewport by remember(state.image?.bitmap) { mutableStateOf<ImageRect?>(null) }
@@ -159,15 +173,7 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                 HorizontalDivider()
             }
             Text("Backend: ${state.backendLabel}")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                BackendPreference.entries.forEach { preference ->
-                    FilterChip(
-                        selected = state.backendPreference == preference,
-                        onClick = { translator.preferBackend(preference) },
-                        label = { Text(if (preference == BackendPreference.GPU) "GPU (experimental)" else "CPU") },
-                    )
-                }
-            }
+            BackendPicker(state, translator::preferBackend)
             state.lastFrames?.let { Text(it.label(), style = MaterialTheme.typography.bodySmall) }
             when (state.screen) {
                 Screen.Text, Screen.Image -> {

@@ -99,11 +99,16 @@ internal class NativeEngine {
     fun load(path: String, preference: BackendPreference, threads: Int): BackendStatus =
         backend.load(
             path, preference, false, ::isCancelled,
-            loadCpu = { load(start(), path.encodeToByteArray(), false, threads); completedLoads++ },
+            loadCpu = { loadCpu(path, threads) },
             loadVulkan = {
                 load(start(), path.encodeToByteArray(), true, threads).decodeToString().also { completedLoads++ }
             },
         )
+
+    private fun loadCpu(path: String, threads: Int) {
+        load(start(), path.encodeToByteArray(), false, threads)
+        completedLoads++
+    }
 
     fun promptFits(prompt: ImagePrompt): Boolean =
         nativePromptFits(start(), prompt.body.encodeToByteArray(), prompt.prefix.encodeToByteArray(), prompt.cap)
@@ -115,21 +120,30 @@ internal class NativeEngine {
         prefix: String = "",
         tuning: CpuTuning,
         greedy: Boolean = false,
+        onCpuFallback: (BackendStatus.Cpu) -> Unit,
         sink: TokenSink,
     ): InferenceStats {
-        val stats = translate(start(), prompt.encodeToByteArray(), threads, cap, prefix.encodeToByteArray(),
-            tuning.batchThreads, tuning.microbatch, tuning.residentPool, tuning.bigCores, tuning.flashAuto, greedy, sink)
+        val body = prompt.encodeToByteArray()
+        val sharedPrefix = prefix.encodeToByteArray()
+        val stats = backend.translate(::isCancelled, ::unload, { loadCpu(it, threads) }, onCpuFallback, sink::onBytes) { emit ->
+            translate(start(), body, threads, cap, sharedPrefix, tuning.batchThreads, tuning.microbatch,
+                tuning.residentPool, tuning.bigCores, tuning.flashAuto, greedy, TokenSink(emit))
+        }
         return InferenceStats(
             stats[0], stats[1], stats[2], stats[3] != 0.0, stats[4].toInt(), stats[5].toInt(),
             stats[6], stats[7], stats[8].toInt(), stats[9], stats[10],
         )
     }
 
-    @Synchronized
     fun close() {
+        unload()
+        backend.clear()
+    }
+
+    @Synchronized
+    private fun unload() {
         if (handle != 0L) destroy(handle)
         handle = 0L
-        backend.clear()
     }
 
     @Keep

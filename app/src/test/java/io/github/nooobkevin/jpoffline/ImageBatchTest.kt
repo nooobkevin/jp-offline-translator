@@ -24,11 +24,11 @@ class ImageBatchTest {
     }
 
     @Test
-    fun parsesUtf8StreamAndPublishesCompleteLinesBeforeEnd() {
+    fun parsesUtf8StreamAndPublishesEveryValidRowAtBatchEnd() {
         val entries = mutableListOf<Pair<Int, String>>()
         val reader = ImageBatchReader(listOf("領収書", "商品 10点")) { index, text -> entries += index to text }
         "1. 收據\n2. 商品 10 件".encodeToByteArray().forEach { reader.accept(byteArrayOf(it)) }
-        assertEquals(listOf(0 to "收據"), entries)
+        assertTrue(entries.isEmpty())
         assertEquals(emptyList<Int>(), reader.finish(false))
         assertEquals(listOf(0 to "收據", 1 to "商品 10 件"), entries)
     }
@@ -143,9 +143,37 @@ class ImageBatchTest {
 
     @Test
     fun rejectsMissingMiddleNumberEvenWithTheRightRowCount() {
-        val parser = ImageBatchReader(listOf("駅", "改札", "出口")) { _, _ -> }
-        parser.accept("1. Station\nGate\n3. Exit".encodeToByteArray())
+        val entries = mutableListOf<Pair<Int, String>>()
+        val parser = ImageBatchReader(listOf("駅", "改札", "出口")) { index, text -> entries += index to text }
+        parser.accept("1. Station\n".encodeToByteArray())
+        assertTrue(entries.isEmpty())
+        parser.accept("Gate\n3. Exit".encodeToByteArray())
         assertEquals(listOf(0, 1), parser.finish(false))
+        assertEquals(listOf(2 to "Exit"), entries)
+    }
+
+    @Test
+    fun continuationAndDuplicateRowsAreNeverPublishedBeforeRetryOrKeep() {
+        val plan = imageBatchPlan(listOf(line("改札", 0), line("入口", 20), line("出口", 40)), null)
+        val replies = listOf("1. Ticket\nsplit gate\n2. Entrance\n3. Exit\n2. Duplicate", "1. Ticket gate").iterator()
+        val entries = mutableListOf<Pair<Int, String>>()
+        val result = runImageBatches(plan, Language.English, {}, { _, sink ->
+            sink(replies.next().encodeToByteArray())
+            false
+        }) { index, text -> entries += index to text }
+        assertEquals(listOf(2 to "Exit", 0 to "Ticket gate", 1 to "入口"), entries)
+        assertEquals(ImageBatchResult(1, 1, 2, false, 1), result)
+    }
+
+    @Test
+    fun truncatedContinuationInvalidatesItsRowButTruncatedNumberedRowDoesNot() {
+        for ((tail, missing) in listOf("split tex" to listOf(0, 1), "2." to listOf(1))) {
+            val entries = mutableListOf<Int>()
+            val reader = ImageBatchReader(listOf("改札", "出口")) { index, _ -> entries += index }
+            reader.accept("1. Ticket\n$tail".encodeToByteArray())
+            assertEquals(missing, reader.finish(true))
+            assertEquals((0..1).filterNot(missing::contains), entries)
+        }
     }
 
     @Test

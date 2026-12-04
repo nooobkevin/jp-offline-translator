@@ -61,10 +61,15 @@ internal data class TranslatorState(
     val cpuTuning: CpuTuning = CpuTuning(),
 ) {
     val hasLineText get() = image?.text == ocrText && ocrText.isNotBlank()
+    val backendPickerEnabled get() = !busy && !backendSwitching
     val backendLabel get() = when {
         backendSwitching -> "Switching to ${backendPreference.name}…"
         actualBackend != null -> actualBackend
         else -> "${backendPreference.name} selected (no model loaded)"
+    }
+
+    fun changeBackendIfIdle(preference: BackendPreference, change: () -> Unit) {
+        if (backendPickerEnabled && backendPreference != preference) change()
     }
 }
 
@@ -87,7 +92,6 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
     private val operationOwner = Any()
     @Volatile private var operationCancelled = false
     private var deferredImage: Uri? = null
-    private var backendChangePending = false
 
     init { refresh() }
 
@@ -109,16 +113,9 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
     fun threads(count: Int) = update { if (it.busy) it else it.copy(threads = count.coerceIn(1, 8)) }
     internal fun tuneCpu(change: (CpuTuning) -> CpuTuning) =
         update { if (it.busy) it else it.copy(cpuTuning = change(it.cpuTuning)) }
-    internal fun preferBackend(preference: BackendPreference) {
-        if (mutable.value.backendPreference == preference) return
+    internal fun preferBackend(preference: BackendPreference) = mutable.value.changeBackendIfIdle(preference) {
         saveBackendPreference(backendPreferences, preference)
         update { it.copy(backendPreference = preference, backendSwitching = true) }
-        backendChangePending = true
-        if (mutable.value.busy) cancel() else applyBackendChange()
-    }
-
-    private fun applyBackendChange() {
-        backendChangePending = false
         run("Switching backend…") {
             engine.close()
             update { it.copy(actualBackend = null) }
@@ -276,7 +273,8 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                 checkCancelled()
                 update { it.copy(status = "Translating ${index + 1} of ${chunks.size}…") }
                 val streamed = ByteArrayOutputStream()
-                val stats = engine.translate(request.prompt(chunk), input.threads, tuning = input.cpuTuning) { bytes ->
+                val stats = engine.translate(request.prompt(chunk), input.threads, tuning = input.cpuTuning,
+                    onCpuFallback = ::showCpuFallback) { bytes ->
                     streamed.write(bytes)
                     if (throttle.ready(SystemClock.elapsedRealtime())) {
                         display((finished + streamed.toString(Charsets.UTF_8.name()).trimEnd('\uFFFD')).joinToString("\n\n"))
@@ -325,7 +323,8 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             fits = { prompt -> ensureLoaded(); engine.promptFits(prompt) },
             translate = { prompt, sink ->
                 ensureLoaded()
-                val stats = engine.translate(prompt.body, threads, prompt.cap, prompt.prefix, tuning) { sink(it) }
+                val stats = engine.translate(prompt.body, threads, prompt.cap, prompt.prefix, tuning,
+                    onCpuFallback = ::showCpuFallback) { sink(it) }
                 checkCancelled()
                 loadMs = stats.loadMs
                 prefillTokens += stats.prefillTokens
@@ -363,15 +362,16 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             update { it.copy(benchmark = "") }
             val before = engine.completedLoads
             if (reload) engine.close()
-            val backend = load().format(arm64)
+            load()
             update { it.copy(status = "Running Japanese → English benchmark…") }
             val output = ByteArrayOutputStream()
             val power = app.getSystemService(PowerManager::class.java)
             val thermalBefore = power.currentThermalStatus
             val stats = engine.translate(TranslationRequest(BENCHMARK_TEXT, Language.English).prompt(BENCHMARK_TEXT),
-                input.threads, tuning = input.cpuTuning, greedy = true) {
+                input.threads, tuning = input.cpuTuning, greedy = true, onCpuFallback = ::showCpuFallback) {
                 output.write(it)
             }
+            val backend = checkNotNull(engine.actualBackend).format(arm64)
             val thermalAfter = power.currentThermalStatus
             val priority = Process.getThreadPriority(Process.myTid())
             val settingsUsed = engine.settingsUsed
@@ -414,6 +414,10 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun showCpuFallback(status: BackendStatus.Cpu) {
+        update { it.copy(actualBackend = status.format(arm64)) }
+    }
+
     private fun checkCancelled() {
         if (operationCancelled) throw CancellationException("Cancelled.")
     }
@@ -451,13 +455,11 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                     Log.i("JPTranslator", "Frames: total=${frameResult.frames} janky=${frameResult.janky} reports_dropped=${frameResult.reportsDropped}")
                 }
                 update {
-                    it.copy(busy = false, progress = null, backendSwitching = backendChangePending,
+                    it.copy(busy = false, progress = null, backendSwitching = false,
                         lastFrames = frameResult ?: it.lastFrames)
                 }
                 if (viewModelScope.isActive) {
-                    if (backendChangePending) {
-                        applyBackendChange()
-                    } else deferredImage?.let {
+                    deferredImage?.let {
                         deferredImage = null
                         recognize(it)
                     }

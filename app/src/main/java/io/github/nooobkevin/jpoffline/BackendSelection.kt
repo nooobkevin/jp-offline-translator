@@ -1,5 +1,7 @@
 package io.github.nooobkevin.jpoffline
 
+import java.io.ByteArrayOutputStream
+
 internal enum class BackendPreference { CPU, GPU }
 
 internal val DEFAULT_BACKEND = BackendPreference.CPU
@@ -36,9 +38,13 @@ internal sealed interface BackendStatus {
 internal class BackendSelection {
     private data class Loaded(val path: String, val preference: BackendPreference, val status: BackendStatus)
     private var loaded: Loaded? = null
+    private var firstVulkanDecode = false
     val actual get() = loaded?.status
 
-    fun clear() { loaded = null }
+    fun clear() {
+        loaded = null
+        firstVulkanDecode = false
+    }
 
     fun load(
         path: String,
@@ -64,6 +70,39 @@ internal class BackendSelection {
             }
         }
         loaded = Loaded(path, preference, status)
+        firstVulkanDecode = status is BackendStatus.Vulkan
         return status
+    }
+
+    fun <Result> translate(
+        isCancelled: () -> Boolean,
+        unload: () -> Unit,
+        loadCpu: (String) -> Unit,
+        onCpuFallback: (BackendStatus.Cpu) -> Unit,
+        sink: (ByteArray) -> Unit,
+        decode: ((ByteArray) -> Unit) -> Result,
+    ): Result {
+        val current = loaded
+        if (!firstVulkanDecode || current == null) return decode(sink)
+        val pending = ByteArrayOutputStream()
+        val result = try {
+            decode { pending.write(it) }
+        } catch (failure: IllegalStateException) {
+            if (isCancelled()) throw failure
+            clear()
+            unload()
+            if (isCancelled()) throw failure
+            loadCpu(current.path)
+            val status = BackendStatus.Cpu(failure.message?.takeIf { it.isNotBlank() } ?: "First decode failed")
+            loaded = current.copy(status = status)
+            onCpuFallback(status)
+            if (isCancelled()) throw failure
+            return decode(sink)
+        }
+        if (!isCancelled()) {
+            firstVulkanDecode = false
+            if (pending.size() > 0) sink(pending.toByteArray())
+        }
+        return result
     }
 }
