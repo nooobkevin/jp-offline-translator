@@ -84,7 +84,9 @@ internal object ResidentInference {
     }
 }
 
-internal data class NativeSetup(val path: String, val config: RunConfig, val cpuCacheDirectory: String)
+internal data class NativeSetup(
+    val path: String, val config: RunConfig, val cpuCacheDirectory: String, val overlapCacheVerify: Boolean = false,
+)
 
 internal data class NativeTranslation(
     val prompt: String,
@@ -140,17 +142,17 @@ internal class NativeEngine : BlockingTranslationEngine<NativeSetup, BackendStat
         cacheDirectory = cpuCacheDirectory
         backend.load(
             path, config.backend, false, ::isCancelled,
-            loadCpu = { loadCpu(path, config.threads, config.extraCpuBuffers) },
+            loadCpu = { loadCpu(path, config.threads, config.extraCpuBuffers, overlapCacheVerify) },
             loadVulkan = {
-                load(start(), path.encodeToByteArray(), true, config.threads, true, byteArrayOf()).decodeToString()
+                load(start(), path.encodeToByteArray(), true, config.threads, true, byteArrayOf(), false).decodeToString()
                     .also { completedLoads++ }
             },
             extraBuffers = config.extraCpuBuffers,
         )
     }
 
-    private fun loadCpu(path: String, threads: Int, extraBuffers: Boolean = true) {
-        load(start(), path.encodeToByteArray(), false, threads, extraBuffers, cacheDirectory.encodeToByteArray())
+    private fun loadCpu(path: String, threads: Int, extraBuffers: Boolean = true, overlapCacheVerify: Boolean = false) {
+        load(start(), path.encodeToByteArray(), false, threads, extraBuffers, cacheDirectory.encodeToByteArray(), overlapCacheVerify)
         completedLoads++
     }
 
@@ -247,6 +249,7 @@ internal class NativeEngine : BlockingTranslationEngine<NativeSetup, BackendStat
     private external fun nativePromptFits(handle: Long, body: ByteArray, prefix: ByteArray, cap: Int): Boolean
     private external fun load(
         handle: Long, path: ByteArray, gpu: Boolean, threads: Int, extraBuffers: Boolean, cacheDirectory: ByteArray,
+        overlapCacheVerify: Boolean,
     ): ByteArray
     private external fun translate(
         handle: Long,

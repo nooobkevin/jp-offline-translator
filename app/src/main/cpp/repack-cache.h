@@ -21,7 +21,10 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <system_error>
+#include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include "repack-build.h"
@@ -46,6 +49,37 @@ class RepackCache {
         int fd;
         bool hit;
     };
+    struct Candidate {
+        int fd = -1;
+        struct stat info{};
+        void *mapping = MAP_FAILED;
+        size_t total = 0;
+        Header header{};
+        bool attempted = true;
+        bool invalid = false;
+        double ms = 0;
+
+        ~Candidate() { release(); }
+
+        void release() {
+            if (mapping != MAP_FAILED) munmap(std::exchange(mapping, MAP_FAILED), total);
+            if (fd >= 0) close(std::exchange(fd, -1));
+        }
+
+        bool unchanged() const {
+            struct stat now{};
+            if (fstat(fd, &now) != 0 || info.st_size != now.st_size) return false;
+#ifdef __APPLE__
+            return info.st_mtimespec.tv_sec == now.st_mtimespec.tv_sec &&
+                info.st_mtimespec.tv_nsec == now.st_mtimespec.tv_nsec &&
+                info.st_ctimespec.tv_sec == now.st_ctimespec.tv_sec &&
+                info.st_ctimespec.tv_nsec == now.st_ctimespec.tv_nsec;
+#else
+            return info.st_mtim.tv_sec == now.st_mtim.tv_sec && info.st_mtim.tv_nsec == now.st_mtim.tv_nsec &&
+                info.st_ctim.tv_sec == now.st_ctim.tv_sec && info.st_ctim.tv_nsec == now.st_ctim.tv_nsec;
+#endif
+        }
+    };
     static inline thread_local RepackCache *active = nullptr;
     static constexpr size_t max_entries = 16;
     std::string directory;
@@ -59,6 +93,8 @@ class RepackCache {
     bool unavailable = false;
     double read_ms = 0;
     double write_ms = 0;
+    Candidate candidate;
+    std::thread verifier;
 
     struct Timer {
         double &ms;
@@ -75,12 +111,13 @@ class RepackCache {
         return combine(seed, value, std::strlen(value));
     }
 
-    static bool source_identity(const std::string &path, uint64_t &key) {
+    static bool source_identity(const std::string &path, uint64_t &key, uint64_t *source_bytes = nullptr) {
         const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) return false;
         struct stat info{};
         bool ok = fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0;
         if (ok) {
+            if (source_bytes) *source_bytes = info.st_size;
             const uint64_t identity[] = { uint64_t(info.st_dev), uint64_t(info.st_ino), uint64_t(info.st_size),
 #ifdef __APPLE__
                 uint64_t(info.st_mtimespec.tv_sec), uint64_t(info.st_mtimespec.tv_nsec),
@@ -123,6 +160,33 @@ class RepackCache {
         return key;
     }
 
+    static void verify(Candidate &result, const std::string &file, uint64_t limit,
+                       size_t expected_bytes = 0, uint64_t expected_key = 0) {
+        Timer timer(result.ms);
+        result.fd = open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (result.fd < 0) {
+            result.invalid = errno != ENOENT;
+            return;
+        }
+        result.invalid = true;
+        if (fstat(result.fd, &result.info) != 0 || !S_ISREG(result.info.st_mode) ||
+            result.info.st_size < static_cast<off_t>(prefix)) return;
+        const auto total = static_cast<uint64_t>(result.info.st_size);
+        if (total > limit) {
+            result.attempted = false;
+            return;
+        }
+        if (expected_bytes && total != expected_bytes + prefix) return;
+        result.total = total;
+        result.mapping = mmap(nullptr, total, PROT_READ, MAP_PRIVATE, result.fd, 0);
+        if (result.mapping == MAP_FAILED) return;
+        std::memcpy(&result.header, result.mapping, sizeof(result.header));
+        if (result.header.tag != magic || result.header.bytes != total - prefix ||
+            (expected_bytes && result.header.key != expected_key)) return;
+        result.invalid = result.header.checksum != XXH3_64bits(
+            static_cast<char *>(result.mapping) + prefix, total - prefix);
+    }
+
     void *allocate(const char *backend, size_t bytes) {
         const auto slot = index++;
         if (slot >= max_entries || bytes > SIZE_MAX - prefix || bytes > INT64_MAX - prefix) {
@@ -135,28 +199,29 @@ class RepackCache {
         const auto temp = file + ".tmp";
         const size_t total = bytes + prefix;
         void *mapping = MAP_FAILED;
-        {
-            Timer timer(read_ms);
-            const int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-            if (fd >= 0) {
-                struct stat info{};
-                if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && uint64_t(info.st_size) == total) {
-                    mapping = mmap(nullptr, total, PROT_READ, MAP_PRIVATE, fd, 0);
-                    if (mapping != MAP_FAILED) {
-                        Header header{};
-                        std::memcpy(&header, mapping, sizeof(header));
-                        if (header.tag != magic || header.key != key || header.bytes != bytes ||
-                            header.checksum != XXH3_64bits(static_cast<char *>(mapping) + prefix, bytes)) {
-                            munmap(mapping, total);
-                            mapping = MAP_FAILED;
-                        }
-                    }
-                }
-                close(fd);
-                invalid |= mapping == MAP_FAILED;
-            } else if (errno != ENOENT) {
+        const auto take = [&](Candidate &verified) {
+            read_ms += verified.ms;
+            if (verified.invalid) {
                 invalid = true;
+            } else if (verified.mapping != MAP_FAILED) {
+                if (verified.header.key == key && verified.header.bytes == bytes && verified.unchanged()) {
+                    mapping = std::exchange(verified.mapping, MAP_FAILED);
+                } else {
+                    invalid = true;
+                }
             }
+        };
+        bool prepared = false;
+        if (slot == 0 && verifier.joinable()) {
+            verifier.join();
+            prepared = candidate.attempted;
+            if (prepared) take(candidate);
+            candidate.release();
+        }
+        if (!prepared) {
+            Candidate synchronous;
+            verify(synchronous, file, SIZE_MAX, bytes, key);
+            take(synchronous);
         }
         if (mapping != MAP_FAILED) {
             void *base = static_cast<char *>(mapping) + prefix;
@@ -188,18 +253,28 @@ class RepackCache {
     }
 
 public:
-    RepackCache(const std::string &dir, const std::string &path) : directory(dir), model(path) {
+    RepackCache(const std::string &dir, const std::string &path, bool overlap = false) : directory(dir), model(path) {
         if (directory.empty()) return;
         entries.reserve(max_entries);
         lock = open((directory + "/lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0 || !source_identity(model, source_key)) return;
+        uint64_t source_bytes = 0;
+        if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0 || !source_identity(model, source_key, &source_bytes)) return;
         for (size_t slot = 0; slot < max_entries; ++slot) {
             unlink((directory + "/weights-" + std::to_string(slot) + ".tmp").c_str());
         }
         active = this;
+        const auto file = directory + "/weights-0";
+        const auto limit = std::min<uint64_t>(SIZE_MAX, 2 * source_bytes);
+        if (overlap && access(file.c_str(), F_OK) == 0) {
+            try {
+                verifier = std::thread([this, file, limit] { verify(candidate, file, limit); });
+            } catch (const std::system_error &) {
+            }
+        }
     }
 
     ~RepackCache() {
+        if (verifier.joinable()) verifier.join();
         for (const auto &entry : entries) {
             if (entry.fd < 0) continue;
             close(entry.fd);

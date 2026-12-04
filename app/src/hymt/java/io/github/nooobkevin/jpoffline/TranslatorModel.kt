@@ -364,7 +364,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
 
     private fun translateLines(
         lines: List<OcrLine>, target: Language, config: RunConfig, viewport: ImageRect?, metrics: MetricsCollector?,
-        sweep: Boolean = false,
+        sweep: Boolean = false, cacheDirectory: File = repackDirectory(),
     ) {
         val start = SystemClock.elapsedRealtime()
         val plan = imageBatchPlan(lines, viewport)
@@ -392,7 +392,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         fun ensureLoaded() {
             if (ready) return
             if (!sweep && engine.actualBackend == null) update { it.copy(status = "Loading model…") }
-            load(config)
+            load(config, cacheDirectory)
             ready = true
         }
         fun translate(prompt: ImagePrompt, sink: (ByteArray) -> Unit): Boolean {
@@ -525,6 +525,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         val photoLines = checkNotNull(photo).lines
         run("Preparing full test…") {
             check(modelFile() != null) { "Import the GGUF before running the full test." }
+            val testCache = kotlin.io.path.createTempDirectory(app.cacheDir.toPath(), "full-test-weights-").toFile()
             val rows = mutableListOf<FullDeviceTestRow>()
             var restored = false
             update { it.copy(fullDeviceTest = null) }
@@ -537,12 +538,17 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                     perform = { step, options ->
                         update { it.copy(status = "${step.index}/${plan.size} · ${step.label}",
                             progress = (step.index - 1).toFloat() / plan.size) }
+                        if (step.cacheTrial == DeviceTestCacheTrial.OPEN) {
+                            engine.close()
+                            check(clearPackedWeights(testCache)) { "Could not reset the full-test repack cache." }
+                        }
                         val (_, metrics) = measureRun(step.scope.screen, step.config, options,
                             comparison = true, reload = step.reload) { collector ->
                             comparisonAttempt(onFailure = {
                                 checkCancelled()
                                 RunOutcome.ERROR
                             }) {
+                                step.cacheTrial?.let { load(step.config, testCache, it.overlap) }
                                 when (step.scope) {
                                     DeviceTestScope.IMAGE -> {
                                         val variant = step.config.imageInference
@@ -550,7 +556,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                                             val prepare = {
                                                 engine.prepareLines(imageLinePrefix(input.imageTarget), step.config)
                                             }
-                                            load(step.config)
+                                            load(step.config, testCache)
                                             readImageLines(checkNotNull(photo).bitmap, onSubmitted = {
                                                 if (variant == ImageInference.LINE_OCR_OVERLAP) prepare()
                                             }, onOcrMs = { collector?.ocrMs = it }).also {
@@ -558,10 +564,12 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                                             }
                                         } else photoLines
                                         translateLines(lines, input.imageTarget,
-                                            step.config, viewport = null, metrics = collector, sweep = true)
+                                            step.config, viewport = null, metrics = collector, sweep = true,
+                                            cacheDirectory = testCache)
                                         if ((collector?.image?.lines ?: 0) > 0) RunOutcome.OK else RunOutcome.EMPTY
                                     }
-                                    DeviceTestScope.BENCHMARK -> benchmarkOnce(step.config, collector, log = false)
+                                    DeviceTestScope.BENCHMARK -> benchmarkOnce(step.config, collector, log = false,
+                                        cacheDirectory = testCache)
                                 }
                             }
                         }
@@ -583,6 +591,8 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                 update { it.copy(status = if (restored) "Full test cancelled; backend restored."
                     else "Full test cancelled; could not restore the backend.") }
                 return@run
+            } finally {
+                testCache.deleteRecursively()
             }
             if (operationCancelled) {
                 update { it.copy(status = if (restored) "Full test cancelled; backend restored."
@@ -595,9 +605,11 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun benchmarkOnce(config: RunConfig, metrics: MetricsCollector?, log: Boolean): RunOutcome {
+    private fun benchmarkOnce(
+        config: RunConfig, metrics: MetricsCollector?, log: Boolean, cacheDirectory: File = repackDirectory(),
+    ): RunOutcome {
         val before = engine.completedLoads
-        load(config)
+        load(config, cacheDirectory)
         val output = ByteArrayOutputStream()
         val stats = engine.translate(TranslationRequest(BENCHMARK_TEXT, Language.English).prompt(BENCHMARK_TEXT),
             config.threads, tuning = config.tuning, greedy = true, detailed = metrics?.detailed == true,
@@ -684,12 +696,16 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         }
     }.getOrNull()
 
-    private fun load(config: RunConfig = mutable.value.runConfig): BackendStatus {
+    private fun load(
+        config: RunConfig = mutable.value.runConfig, directory: File = repackDirectory(), overlapCacheVerify: Boolean = false,
+    ): BackendStatus {
         val file = checkNotNull(modelFile()) { "No GGUF found. Import the model or use adb push." }
         return try {
-            val directory = repackDirectory()
             if (config.extraCpuBuffers && !directory.isDirectory) directory.mkdirs()
-            engine.prepare(NativeSetup(file.absolutePath, config, directory.absolutePath.takeIf { directory.isDirectory }.orEmpty()))
+            engine.prepare(NativeSetup(
+                file.absolutePath, config, directory.absolutePath.takeIf { directory.isDirectory }.orEmpty(),
+                overlapCacheVerify,
+            ))
         } finally {
             update { it.copy(actualBackend = engine.actualBackend?.format(arm64)) }
         }
