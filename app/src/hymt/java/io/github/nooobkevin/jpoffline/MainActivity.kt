@@ -282,6 +282,9 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                         enabled = !state.busy && state.backendPreference == BackendPreference.CPU)
                     Text("Turning this off reloads the CPU model on the next run and may slow translation.",
                         style = MaterialTheme.typography.bodySmall)
+                    OutlinedButton(onClick = translator::clearRepackCache, enabled = !state.busy) {
+                        Text("Clear repack cache")
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = { translator.benchmark() }, enabled = state.model != null && !state.busy) {
                             Text("Run benchmark")

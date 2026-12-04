@@ -3,6 +3,7 @@
 #include "llama.h"
 #include "cpu-tuning.h"
 #include "load-stages.h"
+#include "repack-cache.h"
 
 #include <algorithm>
 #include <atomic>
@@ -134,7 +135,8 @@ public:
     }
 
     double load(const std::string &new_path, bool reload, ggml_backend_dev_t device = nullptr, int threads = 4,
-                llama_load_mode load_mode = LLAMA_LOAD_MODE_AUTO, bool extra_cpu_buffers = true) {
+                llama_load_mode load_mode = LLAMA_LOAD_MODE_AUTO, bool extra_cpu_buffers = true,
+                const std::string &cache_directory = {}) {
         check_cancelled();
         if (model && path == new_path && !reload) return load_ms;
         context.reset();
@@ -157,10 +159,20 @@ public:
             return !engine.cancelled.load();
         };
         params.progress_callback_user_data = this;
+        RepackCache cache(!device && extra_cpu_buffers && load_mode != LLAMA_LOAD_MODE_NONE ?
+            cache_directory : std::string{}, new_path);
         {
             LoadStages::Measure measure(load_stages);
             model.reset(llama_model_load_from_file(new_path.c_str(), params));
         }
+        if (!cache.finish(model && !cancelled.load())) {
+            model.reset();
+            throw std::runtime_error("The GGUF changed during loading. Retry with a stable file.");
+        }
+        load_stages.cache_status = cache.status();
+        load_stages.cache_bytes = cache.file_bytes();
+        load_stages.cache_read_ms = cache.read_time();
+        load_stages.cache_write_ms = cache.write_time();
         const auto model_ms = elapsed(start);
         try {
             check_cancelled();
@@ -182,7 +194,7 @@ public:
     Stats translate(const std::string &prompt, int threads, Sink emit,
                     int max_output = 1024, const std::string &shared_prefix = {},
                     Sampling sampling = Sampling::Automatic, uint32_t seed = LLAMA_DEFAULT_SEED,
-                    CpuTuning tuning = {}, bool detailed = false) {
+                    CpuTuning tuning = {}, bool detailed = false, std::vector<llama_token> *trace_tokens = nullptr) {
         const auto started = Clock::now();
         check_cancelled();
         if (!model) throw std::runtime_error("No model is loaded.");
@@ -298,6 +310,7 @@ public:
             auto token = llama_sampler_sample(sampler.get(), context.get(), -1);
             if (detailed) sampling_ms += elapsed(sampling_start);
             if (llama_vocab_is_eog(vocab, token)) break;
+            if (trace_tokens) trace_tokens->push_back(token);
             int size = llama_token_to_piece(vocab, token, piece.data(), piece.size(), 0, false);
             if (size < 0) {
                 piece.resize(-size);
