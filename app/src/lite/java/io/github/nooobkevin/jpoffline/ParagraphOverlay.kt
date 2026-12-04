@@ -1,7 +1,7 @@
 package io.github.nooobkevin.jpoffline
 
 import android.graphics.Paint
-import android.text.Layout
+import android.graphics.text.LineBreaker
 import android.text.StaticLayout
 import android.text.TextPaint
 
@@ -15,7 +15,7 @@ internal fun prepareParagraphOverlay(label: OverlayLabel): PreparedOverlay {
             textSize = fontSize
         }
         return StaticLayout.Builder.obtain(text, 0, text.length, ink, width)
-            .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE).setIncludePad(false).build()
+            .setBreakStrategy(LineBreaker.BREAK_STRATEGY_SIMPLE).setIncludePad(false).build()
     }
     var lower = 1f
     var upper = (height * .78f).coerceAtLeast(lower)
