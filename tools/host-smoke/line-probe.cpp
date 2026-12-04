@@ -333,6 +333,54 @@ int leaflet(Inference &engine, const std::vector<std::string> &lines, int repeat
     engine.release_lines();
     return stable ? 0 : 1;
 }
+
+int page_sweep(const char *model, const std::vector<std::string> &lines, int repeats, const char *cache) {
+    struct Profile {
+        const char *name;
+        int decode;
+        CpuTuning tuning;
+        Inference::WarmMode mode = Inference::WarmMode::Default;
+    };
+    const Profile profiles[]{
+        {"page", 3, {4, 256, true, true, true}},
+        {"page_4d6p", 4, {6, 256, true, false, true}},
+        {"page_4d6p_512", 4, {6, 512, true, false, true}},
+        {"page_draft", 3, {4, 256, true, true, true}, Inference::WarmMode::Draft},
+    };
+    const auto body = page(lines);
+    std::vector<llama_token> baseline;
+    bool stable = true;
+    std::cout << "profile\trun\tprefilled\treused\tgenerated\tlimited\tprefill_ms\tdecode_ms\tfirst_ms\t"
+                 "wall_ms\tsetup_ms\tproposed\taccepted\tmatches_page\tmatches_first\ttoken_hash\tsettings\n";
+    for (const auto &profile : profiles) {
+        Inference engine;
+        engine.load(model, true, nullptr, threads, LLAMA_LOAD_MODE_MMAP, true, cache);
+        std::vector<llama_token> first;
+        for (int run = 0; run <= repeats; ++run) {
+            std::vector<llama_token> tokens;
+            llama_token stop = LLAMA_TOKEN_NULL;
+            const auto start = Clock::now();
+            const auto stats = engine.translate(body, profile.decode, [](const char *, int) {}, 1024, "【背景信息】\n",
+                Inference::Sampling::Greedy, LLAMA_DEFAULT_SEED, profile.tuning, true, &tokens, profile.mode, &stop);
+            const auto wall = ms(start);
+            tokens.push_back(stop);
+            if (run == 1) {
+                first = tokens;
+                if (std::string(profile.name) == "page") baseline = tokens;
+            }
+            if (std::string(profile.name) == "page" && run > 0) stable &= tokens == baseline;
+            stable &= !stats.hit_limit && stop != LLAMA_TOKEN_NULL && stats.decode_tokens > 0;
+            std::cout << profile.name << '\t' << run << '\t' << stats.prefill_tokens << '\t' << stats.reused_tokens
+                      << '\t' << stats.decode_tokens << '\t' << stats.hit_limit << '\t' << stats.prefill_ms
+                      << '\t' << stats.decode_ms << '\t' << stats.first_token_ms << '\t' << wall << '\t' << stats.context_ms
+                      << '\t' << stats.draft_proposed << '\t' << stats.draft_accepted
+                      << '\t' << (tokens == baseline) << '\t' << (tokens == first)
+                      << '\t' << XXH3_64bits(tokens.data(), tokens.size() * sizeof(llama_token))
+                      << '\t' << engine.cpu_settings() << std::endl;
+        }
+    }
+    return stable ? 0 : 1;
+}
 }
 
 int main(int argc, char **argv) {
@@ -349,6 +397,10 @@ int main(int argc, char **argv) {
         if (level >= GGML_LOG_LEVEL_WARN && level != GGML_LOG_LEVEL_CONT) std::cerr << text;
     }, nullptr);
     llama_backend_init();
+    if (std::string(argv[3]) == "--page") {
+        if (argc != 6 || std::stoi(argv[4]) < 3) return 2;
+        return page_sweep(argv[1], receipt, std::stoi(argv[4]), argv[5]);
+    }
     Inference engine;
     engine.load(argv[1], true, nullptr, threads, LLAMA_LOAD_MODE_MMAP, true);
     if (argc == 4) return margins(engine, receipt, argv[3]);

@@ -13,7 +13,7 @@ static void require(bool expected, const char *check) {
 
 static void check(const fs::path &directory, const fs::path &model, const char *expected,
                   const char *backend = "CPU_REPACK", size_t bytes = 4096) {
-    RepackCache cache(directory, model);
+    RepackCache cache(directory, model, std::getenv("JP_PROBE_CACHE_OVERLAP") != nullptr);
     auto *base = RepackCache::buffer(backend, bytes);
     if (std::strcmp(expected, "disabled") == 0) {
         require(!base && std::strcmp(cache.status(), expected) == 0, "low disk did not disable caching");
@@ -42,6 +42,7 @@ int main(int argc, char **argv) {
         const auto model = root / "synthetic-model";
         fs::create_directory(directory);
         std::ofstream(model) << "synthetic model identity";
+        fs::resize_file(model, 128 * 1024);
         std::ofstream(directory / "weights-0.tmp") << "interrupted publish";
         std::ofstream(directory / "weights-1") << "stale slot";
         std::ofstream(directory / "weights-15") << "stale slot";
@@ -57,7 +58,18 @@ int main(int argc, char **argv) {
         {
             std::fstream payload(directory / "weights-0", std::ios::binary | std::ios::in | std::ios::out);
             payload.seekp(-1, std::ios::end);
-            payload.put(0);
+            payload.put(0x48);
+        }
+        check(directory, model, "invalid");
+        check(directory, model, "hit");
+        const auto packed = directory / "weights-0";
+        fs::resize_file(packed, fs::file_size(packed) - 1);
+        check(directory, model, "invalid");
+        check(directory, model, "hit");
+        {
+            std::fstream payload(packed, std::ios::binary | std::ios::in | std::ios::out);
+            payload.seekp(-1743, std::ios::end);
+            payload.put(0x48);
         }
         check(directory, model, "invalid");
         check(directory, model, "hit");
@@ -80,7 +92,7 @@ int main(int argc, char **argv) {
             check(overflow, model, "disabled", "CPU_REPACK", size_t(space.f_bavail) * space.f_frsize);
             require(!fs::exists(overflow / "weights-0.tmp"), "low disk attempted to publish");
         }
-        std::cout << "PASS: miss/hit, interrupted temp, stale slots, checksum fallback, backend/layout/model/CPU policy and low disk\n";
+        std::cout << "PASS: miss/hit, interrupted temp, stale slots, truncation and checksum fallback, backend/layout/model/CPU policy and low disk\n";
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

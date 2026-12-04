@@ -74,14 +74,14 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_setCancelled(JNIEnv *, jobject,
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_io_github_nooobkevin_jpoffline_NativeEngine_load(JNIEnv *env, jobject, jlong handle,
                                                      jbyteArray path, jboolean gpu, jint threads, jboolean extra_buffers,
-                                                     jbyteArray cache_directory) {
+                                                     jbyteArray cache_directory, jboolean overlap_cache_verify) {
     try {
         const auto device = gpu ? vulkan_device() : nullptr;
         char description[256] = {};
         if (device) ggml_backend_vk_get_device_description(vulkan_device_index, description, sizeof(description));
         const std::string name = description;
         const auto ms = engine(handle)->load(bytes(env, path), true, device, threads,
-            LLAMA_LOAD_MODE_AUTO, extra_buffers, bytes(env, cache_directory));
+            LLAMA_LOAD_MODE_AUTO, extra_buffers, bytes(env, cache_directory), overlap_cache_verify);
         const auto &stages = engine(handle)->load_profile();
         __android_log_print(ANDROID_LOG_INFO, tag,
             "Model ready: load_ms=%.1f open_metadata_ms=%.1f mmap_buffer_setup_ms=%.1f weight_load_repack_ms=%.1f"

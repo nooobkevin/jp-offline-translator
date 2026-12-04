@@ -362,7 +362,7 @@ public:
 
     double load(const std::string &new_path, bool reload, ggml_backend_dev_t device = nullptr, int threads = 4,
                 llama_load_mode load_mode = LLAMA_LOAD_MODE_AUTO, bool extra_cpu_buffers = true,
-                const std::string &cache_directory = {}) {
+                const std::string &cache_directory = {}, bool overlap_cache_verify = false) {
         check_cancelled();
         if (model && path == new_path && !reload) return load_ms;
         release_lines();
@@ -390,7 +390,7 @@ public:
         };
         params.progress_callback_user_data = this;
         RepackCache cache(!device && extra_cpu_buffers && load_mode != LLAMA_LOAD_MODE_NONE ?
-            cache_directory : std::string{}, new_path);
+            cache_directory : std::string{}, new_path, overlap_cache_verify);
         {
             LoadStages::Measure measure(load_stages);
             model.reset(llama_model_load_from_file(new_path.c_str(), params));

@@ -30,17 +30,20 @@ class FullDeviceTestTest {
             FullDeviceTestStep(1, image, imageCpu, cold, DeviceTestCacheTrial.OPEN),
             FullDeviceTestStep(2, image, imageCpu, warmFirst),
             FullDeviceTestStep(3, image, imageCpu, cold, DeviceTestCacheTrial.REOPEN),
-            FullDeviceTestStep(4, image, imageCpu.copy(warmMode = WarmMode.NO_PREFIX), warmFirst),
-            FullDeviceTestStep(5, image, imageCpu.copy(warmMode = WarmMode.DRAFT), warmFirst),
-            FullDeviceTestStep(6, image, imageCpu.copy(warmMode = WarmMode.DRAFT), warmSecond),
-            FullDeviceTestStep(7, image, imageGpu, cold),
-            FullDeviceTestStep(8, image, imageGpu, warmFirst),
-            FullDeviceTestStep(9, bench, off, cold),
-            FullDeviceTestStep(10, bench, off, warmFirst),
-            FullDeviceTestStep(11, bench, off, warmSecond),
-            FullDeviceTestStep(12, bench, on, cold),
-            FullDeviceTestStep(13, bench, on, warmFirst),
-            FullDeviceTestStep(14, bench, on, warmSecond),
+            FullDeviceTestStep(4, image, imageCpu, cold, DeviceTestCacheTrial.REOPEN_OVERLAP),
+            FullDeviceTestStep(5, image, imageCpu.copy(warmMode = WarmMode.NO_PREFIX), warmFirst),
+            FullDeviceTestStep(6, image, imageCpu.copy(warmMode = WarmMode.DRAFT), warmFirst),
+            FullDeviceTestStep(7, image, imageCpu.copy(warmMode = WarmMode.DRAFT), warmSecond),
+            FullDeviceTestStep(8, image, imageGpu, cold),
+            FullDeviceTestStep(9, image, imageGpu, warmFirst),
+            FullDeviceTestStep(10, bench, off, cold),
+            FullDeviceTestStep(11, bench, off, warmFirst),
+            FullDeviceTestStep(12, bench, off, warmSecond),
+            FullDeviceTestStep(13, bench, on, cold, DeviceTestCacheTrial.OPEN),
+            FullDeviceTestStep(14, bench, on, cold, DeviceTestCacheTrial.REOPEN),
+            FullDeviceTestStep(15, bench, on, cold, DeviceTestCacheTrial.REOPEN_OVERLAP),
+            FullDeviceTestStep(16, bench, on, warmFirst),
+            FullDeviceTestStep(17, bench, on, warmSecond),
         ) + ImageInference.entries.drop(1).mapIndexed { index, variant ->
             val cpu = when (variant) {
                 ImageInference.LINE_COPY_WIDE -> imageCpu.copy(threads = 3,
@@ -49,9 +52,10 @@ class FullDeviceTestTest {
                     cpu = CpuTuning(batchThreads = 6, microbatch = 512, residentPool = false, bigCores = false))
                 else -> imageCpu
             }
-            FullDeviceTestStep(15 + index, image, cpu.copy(imageInference = variant, warmMode = WarmMode.NO_PREFIX), warmFirst)
+            FullDeviceTestStep(18 + index, image, cpu.copy(imageInference = variant, warmMode = WarmMode.NO_PREFIX), warmFirst)
         }, plan)
-        assertEquals(listOf(1, 3, 7, 9, 12), plan.filter { it.reload }.map { it.index })
+        assertEquals(listOf(1, 3, 4, 8, 10, 13, 14, 15), plan.filter { it.reload }.map { it.index })
+        assertEquals(listOf(4, 15), plan.filter { it.cacheTrial?.overlap == true }.map { it.index })
     }
 
     @Test fun missingPhotoRefusesToStartRatherThanRunningBenchmarkAlone() {
@@ -103,13 +107,14 @@ class FullDeviceTestTest {
                 1 -> metrics.copy(load = metrics.load.copy(mode = fakePath, extraBuffers = fakeOcr,
                     cacheStatus = RepackCacheStatus.MISS, cacheBytes = 1200000000),
                     observed = ObservedSettings.read("note=$fakeTranslation file=$fakePath"))
-                3 -> metrics.copy(load = metrics.load.copy(cacheStatus = RepackCacheStatus.HIT,
+                3, 4 -> metrics.copy(load = metrics.load.copy(cacheStatus = RepackCacheStatus.HIT,
                     cacheBytes = 1200000000, cacheReadMs = 501.0))
-                7 -> metrics.copy(backend = MeasuredBackend.VULKAN,
+                8 -> metrics.copy(backend = MeasuredBackend.VULKAN,
                     timings = metrics.timings.copy(gpuPrefillWaitMs = 800.0, gpuDecodeWaitMs = 400.0))
-                8 -> metrics.copy(fallback = FallbackReason.from(BackendStatus.Cpu("Unexpected $fakePath $fakeOcr")),
+                9 -> metrics.copy(fallback = FallbackReason.from(BackendStatus.Cpu("Unexpected $fakePath $fakeOcr")),
                     outcome = RunOutcome.ERROR, image = null)
-                12 -> metrics.copy(load = metrics.load.copy(cacheStatus = RepackCacheStatus.HIT))
+                13 -> metrics.copy(load = metrics.load.copy(cacheStatus = RepackCacheStatus.MISS))
+                14, 15 -> metrics.copy(load = metrics.load.copy(cacheStatus = RepackCacheStatus.HIT))
                 else -> metrics
             })
         })
@@ -120,7 +125,7 @@ class FullDeviceTestTest {
         val table = block.lineSequence().filterNot { it.startsWith("#") }.map { it.split('\t') }.toList()
         val headers = table.first()
         val rows = table.drop(1)
-        assertEquals(21, rows.size)
+        assertEquals(24, rows.size)
         assertTrue(rows.all { it.size == headers.size })
         listOf("Step index", "scope", "Requested CPU repack", "CPU extra buffers used", "Mapped MiB", "Repacked MiB",
             "Wall ms", "First token ms (native)", "GPU prefill wait ms", "GPU decode wait ms", "Decode p50 ms",
@@ -128,32 +133,46 @@ class FullDeviceTestTest {
             "Backend used", "Fallback reason", "Image output lines", "Prompt tokens", "Decode tok/s",
             "Load ms", "Process RSS KiB").forEach { assertTrue(it, it in headers) }
         fun cell(step: Int, column: String) = rows[step - 1][headers.indexOf(column)]
-        assertEquals("first open (cache miss)", cell(1, "Trial"))
-        assertEquals("model re-open (cache hit)", cell(3, "Trial"))
+        assertEquals("fresh open (cache miss)", cell(1, "Trial"))
+        assertEquals("fresh reopen (cache hit)", cell(3, "Trial"))
         assertEquals("hit", cell(3, "Repack cache status"))
         assertEquals("1200000000", cell(3, "Repack cache bytes"))
         assertEquals("501.00", cell(3, "Repack cache read ms"))
         assertEquals("warm whole page prefix-on draft-off", cell(2, "Trial"))
-        assertEquals("warm whole page prefix-off draft-off", cell(4, "Trial"))
-        assertEquals("warm prefix-on draft-on (experimental) first", cell(5, "Trial"))
-        assertEquals("warm prefix-on draft-on (experimental) repeat", cell(6, "Trial"))
-        assertEquals("image", cell(8, "scope"))
-        assertEquals("GPU", cell(8, "Requested backend"))
-        assertEquals("CPU", cell(8, "Backend used"))
-        assertEquals("Vulkan failure (details withheld)", cell(8, "Fallback reason"))
-        assertEquals("error", cell(8, "Result"))
-        assertEquals("n/a", cell(8, "Image output lines"))
-        assertEquals("800.00", cell(7, "GPU prefill wait ms"))
-        assertEquals("400.00", cell(7, "GPU decode wait ms"))
-        assertEquals("benchmark", cell(9, "scope"))
-        assertEquals("cold", cell(9, "Trial"))
-        assertEquals("off", cell(11, "Requested CPU repack"))
-        assertEquals("on", cell(12, "Requested CPU repack"))
-        assertEquals("cold (cache hit)", cell(12, "Trial"))
-        assertEquals("畫面卡頓（錯過 3 幀）", cell(14, JANK_HEADER))
-        for (index in 9..14) {
+        assertEquals("warm whole page prefix-off draft-off", cell(5, "Trial"))
+        assertEquals("warm prefix-on draft-on (experimental) first", cell(6, "Trial"))
+        assertEquals("warm prefix-on draft-on (experimental) repeat", cell(7, "Trial"))
+        assertEquals("image", cell(9, "scope"))
+        assertEquals("GPU", cell(9, "Requested backend"))
+        assertEquals("CPU", cell(9, "Backend used"))
+        assertEquals("Vulkan failure (details withheld)", cell(9, "Fallback reason"))
+        assertEquals("error", cell(9, "Result"))
+        assertEquals("n/a", cell(9, "Image output lines"))
+        assertEquals("800.00", cell(8, "GPU prefill wait ms"))
+        assertEquals("400.00", cell(8, "GPU decode wait ms"))
+        assertEquals("benchmark", cell(10, "scope"))
+        assertEquals("cold", cell(10, "Trial"))
+        assertEquals("off", cell(12, "Requested CPU repack"))
+        assertEquals("on", cell(13, "Requested CPU repack"))
+        assertEquals("fresh open (cache miss)", cell(13, "Trial"))
+        assertEquals("fresh reopen (cache hit)", cell(14, "Trial"))
+        assertEquals("fresh reopen, verification overlap (experimental) (cache hit)", cell(4, "Trial"))
+        assertEquals(cell(4, "Trial"), cell(15, "Trial"))
+        assertEquals("miss", cell(13, "Repack cache status"))
+        assertEquals("hit", cell(14, "Repack cache status"))
+        assertEquals("畫面卡頓（錯過 3 幀）", cell(17, JANK_HEADER))
+        for (index in 10..17) {
             assertTrue(cell(index, "Requested settings").startsWith(
                 "decode=3 prefill=4 ubatch=256 affinity=big cores flash=auto mmap=auto pool=resident"))
+        }
+    }
+
+    @Test fun unexpectedCacheStatusDoesNotMasqueradeAsAHit() {
+        val step = plan.single { it.scope == DeviceTestScope.BENCHMARK && it.cacheTrial == DeviceTestCacheTrial.REOPEN }
+        val metrics = syntheticMetrics(step.scope.screen, step.config, resident = false)
+        for ((status, label) in listOf(RepackCacheStatus.INVALID to "invalid", null to "unavailable")) {
+            val row = FullDeviceTestRow(step, metrics.copy(load = metrics.load.copy(cacheStatus = status)))
+            assertEquals("fresh reopen (expected cache hit; observed $label)", row.fields().toMap()["Trial"])
         }
     }
 }

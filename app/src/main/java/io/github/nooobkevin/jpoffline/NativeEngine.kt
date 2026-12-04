@@ -118,21 +118,21 @@ internal class NativeEngine {
     fun isResident(path: String, config: RunConfig) =
         backend.isResident(path, config.backend, config.extraCpuBuffers)
 
-    fun load(path: String, config: RunConfig, cpuCacheDirectory: String): BackendStatus {
+    fun load(path: String, config: RunConfig, cpuCacheDirectory: String, overlapCacheVerify: Boolean = false): BackendStatus {
         cacheDirectory = cpuCacheDirectory
         return backend.load(
             path, config.backend, false, ::isCancelled,
-            loadCpu = { loadCpu(path, config.threads, config.extraCpuBuffers) },
+            loadCpu = { loadCpu(path, config.threads, config.extraCpuBuffers, overlapCacheVerify) },
             loadVulkan = {
-                load(start(), path.encodeToByteArray(), true, config.threads, true, byteArrayOf()).decodeToString()
+                load(start(), path.encodeToByteArray(), true, config.threads, true, byteArrayOf(), false).decodeToString()
                     .also { completedLoads++ }
             },
             extraBuffers = config.extraCpuBuffers,
         )
     }
 
-    private fun loadCpu(path: String, threads: Int, extraBuffers: Boolean = true) {
-        load(start(), path.encodeToByteArray(), false, threads, extraBuffers, cacheDirectory.encodeToByteArray())
+    private fun loadCpu(path: String, threads: Int, extraBuffers: Boolean = true, overlapCacheVerify: Boolean = false) {
+        load(start(), path.encodeToByteArray(), false, threads, extraBuffers, cacheDirectory.encodeToByteArray(), overlapCacheVerify)
         completedLoads++
     }
 
@@ -227,6 +227,7 @@ internal class NativeEngine {
     private external fun nativePromptFits(handle: Long, body: ByteArray, prefix: ByteArray, cap: Int): Boolean
     private external fun load(
         handle: Long, path: ByteArray, gpu: Boolean, threads: Int, extraBuffers: Boolean, cacheDirectory: ByteArray,
+        overlapCacheVerify: Boolean,
     ): ByteArray
     private external fun translate(
         handle: Long,

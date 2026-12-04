@@ -28,7 +28,8 @@ int main(int argc, char **argv) {
     try {
         Inference engine;
         const auto load = engine.load(argv[1], true, nullptr, 4,
-            mode == "mmap" ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE, extra == "repack", cache);
+            mode == "mmap" ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE, extra == "repack", cache,
+            std::getenv("JP_PROBE_CACHE_OVERLAP") != nullptr);
         const auto &stages = engine.load_profile();
         std::cout << "load\t" << stages.load_mode << '\t' << extra << '\t' << load << '\t'
                   << stages.metadata_ms << '\t' << stages.map_setup_ms << '\t' << stages.weights_ms

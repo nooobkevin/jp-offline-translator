@@ -2,16 +2,24 @@ package io.github.nooobkevin.jpoffline
 
 internal const val FULL_DEVICE_TEST_LABEL = "一鍵完整測試"
 internal const val FULL_DEVICE_TEST_NOTES =
-    "Image CPU measures model open and re-open with the packed cache kept. Clear the repack cache before timing first open. " +
+    "Image and Benchmark each start with an empty test-only packed cache, then reopen with it kept. " +
+        "The overlap row verifies the same full checksum alongside metadata parsing. " +
+        "Check the observed cache status; a reload does not clear Android’s filesystem cache. " +
         "Warm image speed experiments compare prefix reuse, drafting and independent lines (no page context). " +
         "Only the last two rows include OCR; compare them to isolate overlap. " +
-        "Benchmark repack Off first, then On. Reload does not clear Android’s filesystem cache; On-after-Off is not disk-cold."
+        "Benchmark repack Off runs before On; On-after-Off is not disk-cold."
 
 internal enum class DeviceTestScope(val key: String, val screen: Screen) {
     IMAGE("image", Screen.Image), BENCHMARK("benchmark", Screen.Benchmark),
 }
 
-internal enum class DeviceTestCacheTrial(val label: String) { OPEN("model open"), REOPEN("model re-open") }
+internal enum class DeviceTestCacheTrial(
+    val label: String, val expected: RepackCacheStatus, val overlap: Boolean = false,
+) {
+    OPEN("fresh open", RepackCacheStatus.MISS),
+    REOPEN("fresh reopen", RepackCacheStatus.HIT),
+    REOPEN_OVERLAP("fresh reopen, verification overlap (experimental)", RepackCacheStatus.HIT, overlap = true),
+}
 
 internal data class FullDeviceTestStep(
     val index: Int,
@@ -21,7 +29,7 @@ internal data class FullDeviceTestStep(
     val cacheTrial: DeviceTestCacheTrial? = null,
 ) {
     val reload get() = trial == BenchmarkTrial.COLD
-    val trialLabel get() = cacheTrial?.label ?: when {
+    val trialLabel get() = cacheTrial?.let { "${it.label} (expect cache ${it.expected.label})" } ?: when {
         scope != DeviceTestScope.IMAGE || reload -> trial.label
         config.backend != BackendPreference.CPU -> "warm 1/1"
         config.imageInference != ImageInference.PAGE -> "warm ${config.imageInference.label} (experimental)"
@@ -47,13 +55,20 @@ internal fun fullDeviceTestPlan(hasPhoto: Boolean, current: RunConfig): List<Ful
         add(FullDeviceTestStep(1, DeviceTestScope.IMAGE, imageCpu, BenchmarkTrial.COLD, DeviceTestCacheTrial.OPEN))
         add(FullDeviceTestStep(2, DeviceTestScope.IMAGE, imageCpu, BenchmarkTrial.WARM_FIRST))
         add(FullDeviceTestStep(3, DeviceTestScope.IMAGE, imageCpu, BenchmarkTrial.COLD, DeviceTestCacheTrial.REOPEN))
+        add(FullDeviceTestStep(4, DeviceTestScope.IMAGE, imageCpu, BenchmarkTrial.COLD, DeviceTestCacheTrial.REOPEN_OVERLAP))
         add(FullDeviceTestStep(size + 1, DeviceTestScope.IMAGE, imageCpu.copy(warmMode = WarmMode.NO_PREFIX), BenchmarkTrial.WARM_FIRST))
         val draft = imageCpu.copy(warmMode = WarmMode.DRAFT)
         add(FullDeviceTestStep(size + 1, DeviceTestScope.IMAGE, draft, BenchmarkTrial.WARM_FIRST))
         add(FullDeviceTestStep(size + 1, DeviceTestScope.IMAGE, draft, BenchmarkTrial.WARM_SECOND))
         addSeries(DeviceTestScope.IMAGE, RunConfig(BackendPreference.GPU), 2)
         addSeries(DeviceTestScope.BENCHMARK, RunConfig(BackendPreference.CPU, 3, benchmarkCpu), 3)
-        addSeries(DeviceTestScope.BENCHMARK, RunConfig(BackendPreference.CPU, 3, benchmarkCpu.copy(extraBuffers = true)), 3)
+        val benchmarkOn = RunConfig(BackendPreference.CPU, 3, benchmarkCpu.copy(extraBuffers = true))
+        add(FullDeviceTestStep(size + 1, DeviceTestScope.BENCHMARK, benchmarkOn, BenchmarkTrial.COLD, DeviceTestCacheTrial.OPEN))
+        add(FullDeviceTestStep(size + 1, DeviceTestScope.BENCHMARK, benchmarkOn, BenchmarkTrial.COLD, DeviceTestCacheTrial.REOPEN))
+        add(FullDeviceTestStep(size + 1, DeviceTestScope.BENCHMARK, benchmarkOn, BenchmarkTrial.COLD, DeviceTestCacheTrial.REOPEN_OVERLAP))
+        for (trial in BenchmarkTrial.entries.drop(1)) {
+            add(FullDeviceTestStep(size + 1, DeviceTestScope.BENCHMARK, benchmarkOn, trial))
+        }
         for (variant in ImageInference.entries.drop(1)) {
             val wide = imageCpu.tuning.copy(microbatch = 512, residentPool = false, flashAuto = true)
             val cpu = when (variant) {
@@ -103,17 +118,11 @@ internal inline fun runFullDeviceTest(
 
 internal data class FullDeviceTestRow(val step: FullDeviceTestStep, val metrics: RunMetrics) {
     private fun observedTrial(): String {
+        val cache = step.cacheTrial ?: return step.trialLabel
         val status = metrics.load.cacheStatus
-        if (step.scope == DeviceTestScope.BENCHMARK && step.reload &&
-            step.config.backend == BackendPreference.CPU && step.config.extraCpuBuffers &&
-            status == RepackCacheStatus.HIT) {
-            return "${step.trialLabel} (cache hit)"
-        }
-        if (step.cacheTrial == null || status == null) return step.trialLabel
-        if (step.cacheTrial == DeviceTestCacheTrial.OPEN && status == RepackCacheStatus.MISS) {
-            return "first open (cache miss)"
-        }
-        return "${step.trialLabel} (cache ${status.label})"
+        val observed = status?.label ?: "unavailable"
+        return if (status == cache.expected) "${cache.label} (cache $observed)"
+            else "${cache.label} (expected cache ${cache.expected.label}; observed $observed)"
     }
 
     fun fields(): List<Pair<String, String>> = listOf(

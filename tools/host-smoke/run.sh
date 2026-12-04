@@ -19,8 +19,9 @@ cmake -S "$smoke_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$build_dir" --target host-smoke host-load-probe host-cache-policy
 java -Dfile.encoding=UTF-8 -jar "$work_dir/host-smoke.jar" "$build_dir/host-smoke" "$GGUF_PATH"
 
-mkdir "$work_dir/packed" "$work_dir/policy"
+mkdir "$work_dir/packed" "$work_dir/policy" "$work_dir/overlap-policy"
 "$build_dir/host-cache-policy" "$work_dir/policy"
+JP_PROBE_CACHE_OVERLAP=1 "$build_dir/host-cache-policy" "$work_dir/overlap-policy"
 for expected in miss hit; do
     JP_PROBE_TOKEN_TRACE="$work_dir/$expected.ids" \
         "$build_dir/host-load-probe" "$GGUF_PATH" mmap repack short "$work_dir/packed" 2>"$work_dir/$expected.log" |
@@ -37,4 +38,9 @@ for expected in miss hit; do
     test -s "$work_dir/$expected.ids"
 done
 cmp "$work_dir/miss.ids" "$work_dir/hit.ids"
-echo "PASS: freshly repacked and cache-hit weights produce identical greedy token IDs"
+JP_PROBE_CACHE_OVERLAP=1 JP_PROBE_TOKEN_TRACE="$work_dir/overlap.ids" \
+    "$build_dir/host-load-probe" "$GGUF_PATH" mmap repack short "$work_dir/packed" 2>"$work_dir/overlap.log" |
+    tee "$work_dir/overlap.tsv"
+awk -F '\t' '$1 == "load" && $10 == "hit" { found = 1 } END { exit !found }' "$work_dir/overlap.tsv"
+cmp "$work_dir/miss.ids" "$work_dir/overlap.ids"
+echo "PASS: freshly repacked, synchronous-hit and overlap-hit weights produce identical greedy token IDs"
