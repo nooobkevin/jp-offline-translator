@@ -20,6 +20,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -240,6 +241,10 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
         capture.ocrDone = now()
         capture.units = image.lines.size
         mutable.update { it.copy(photo = LitePhoto(image, it.target)) }
+        if (image.lines.isNotEmpty() && capture.target.packs.any { mutable.value.packs[it]?.stage == PackStage.Checking }) {
+            refreshPacks()
+            state.first { !it.packsBusy }
+        }
         when {
             image.lines.isEmpty() -> mutable.update { it.copy(status = "No Japanese text found.") }
             mutable.value.ready -> translatePhoto(image, capture.target, LiteRuntime.engine, capture)
