@@ -16,9 +16,6 @@ import android.provider.OpenableColumns
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,7 +23,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -252,28 +248,8 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         update { it.copy(image = OcrImage(bitmap, emptyList()), ocrText = "", imageOutput = "", imageTranslations = emptyMap()) }
         checkCancelled()
         val start = SystemClock.elapsedRealtime()
-        val recognizer = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
-        val result = try {
-            recognizer.process(InputImage.fromBitmap(bitmap, 0)).await()
-        } finally {
-            recognizer.close()
-        }
+        val rawLines = recognizeJapanese(bitmap)
         checkCancelled()
-        val rawLines = result.textBlocks.flatMapIndexed { block, recognizedBlock -> recognizedBlock.lines.map { line ->
-            val box = line.boundingBox
-            val bounds = box?.let {
-                ImageRect(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat())
-            }
-            val corners = line.cornerPoints.orEmpty().map { ImagePoint(it.x.toFloat(), it.y.toFloat()) }
-            OcrLine(
-                line.text,
-                box?.left ?: corners.minOfOrNull { it.x.toInt() } ?: 0,
-                box?.top ?: corners.minOfOrNull { it.y.toInt() } ?: 0,
-                box?.bottom ?: corners.maxOfOrNull { it.y.toInt() } ?: 0,
-                overlayRegion(bounds, corners),
-                block,
-            )
-        } }
         val lines = layoutOcr(rawLines, bitmap.imageSize).map(OcrUnit::line)
         val recognized = OcrImage(bitmap, lines)
         val hasModel = modelFile() != null
@@ -636,7 +612,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
     private fun load(config: RunConfig = mutable.value.runConfig): BackendStatus {
         val file = checkNotNull(modelFile()) { "No GGUF found. Import the model or use adb push." }
         return try {
-            engine.load(file.absolutePath, config)
+            engine.prepare(NativeSetup(file.absolutePath, config))
         } finally {
             update { it.copy(actualBackend = engine.actualBackend?.format(arm64)) }
         }

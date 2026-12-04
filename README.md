@@ -11,18 +11,33 @@ Install JDK 21, the Android SDK and command-line tools, Android platform 35, bui
 ```sh
 git clone --recurse-submodules https://github.com/nooobkevin/jp-offline-translator.git
 cd jp-offline-translator
-git switch feat/offline-translator-baseline
 git submodule update --init --recursive
 sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358" "cmake;3.31.6"
-./gradlew testDebugUnitTest :app:checkDebugOfflineManifest assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+./gradlew testHymtDebugUnitTest testLiteDebugUnitTest \
+  :app:checkHymtDebugOfflineManifest :app:checkLiteDebugLiteManifest \
+  lintHymtDebug lintLiteDebug assembleHymtDebug assembleLiteDebug
+adb install -r app/build/outputs/apk/hymt/debug/app-hymt-debug.apk
+adb install -r app/build/outputs/apk/lite/debug/app-lite-debug.apk
 ```
 
-The debug APK targets API 35 and runs on API 29 or newer. The ARM build is specifically for ARMv8.6-A with dot product and i8mm, not older ARM phones. The x86_64 build is for emulator functional checks; **its token rates are not representative of the vivo phone**. The first build needs network access for dependencies. The installed app does not have the `INTERNET` permission. The build rejects declarations in app source and merged manifests; a removal directive strips the permission contributed by ML Kit's transport dependency.
+Both APKs target API 35 and run on API 29 or newer. The Hy-MT3 ARM build is specifically for ARMv8.6-A with dot product and i8mm, not older ARM phones. The x86_64 build is for emulator functional checks; **its token rates are not representative of the vivo phone**. The first build needs network access for dependencies. Hy-MT3 (`io.github.nooobkevin.jpoffline`) does not have the `INTERNET` permission. Its flavor manifest strips that permission from ML Kit's transport dependency. The build checks source and merged permissions for both flavors.
 
-The APK retains `ACCESS_NETWORK_STATE` from ML Kit's datatransport dependency to avoid risking runtime failures in that dependency without an OCR runtime test. It allows querying connectivity state, not opening network sockets without `INTERNET`.
+Both APKs retain `ACCESS_NETWORK_STATE` from ML Kit's datatransport dependency. Hy-MT3 can query connectivity, but cannot open network sockets without `INTERNET`.
 
 The build enables `GGML_VULKAN=ON` for `arm64-v8a` and `x86_64`. CMake uses the pinned NDK's host `glslc` (shaderc) and fetches checksum-pinned Vulkan and SPIR-V headers. Only compiled shaders and backend code ship in the APK; the JNI library links to Android's system `libvulkan.so`.
+
+## JP Offline Lite
+
+Lite (`io.github.nooobkevin.jpoffline.lite`) installs alongside Hy-MT3 and does not ship llama.cpp or use a GGUF. It uses bundled Japanese OCR and Google ML Kit's on-device Japanese → Simplified Chinese or English translation. Lite declares `INTERNET` for explicit language-pack downloads, restricts Android's trusted HTTPS domains to the SDK's model download hosts, and removes the SDK's CCT telemetry transport registration. Translation checks for installed packs and never initiates a download.
+
+For a Lite-only build, run `./gradlew testLiteDebugUnitTest lintLiteDebug assembleLiteDebug`. Only Hy-MT3 depends on the `:hymt-native` CMake build.
+
+1. Select the target and tap **下載離線語言包** while online. Japanese is needed for either target; Simplified Chinese needs a second pack. Each download is about 30 MB. Wait for **已就緒**.
+2. Turn off network access. In **Image**, tap **Pick image**, use **Camera**, or share an image to Lite. Ready packs allow automatic translation after OCR. Tap a translated block to read its full text; switch to **Original** for the unmodified photo. If needed, use **Translate with Google** to retranslate after changing the target.
+3. Keep the same photo selected, go to **Benchmark** and tap **一鍵完整測試**, then **Copy results TSV**. Engine `1` is ML Kit; target `1` is Simplified Chinese and `2` is English. Trials `0`, `1`, and `2` are client cold, first warm, and second warm. Photo timing includes OCR but excludes picking and decoding; cold translation includes client creation and first inference, not downloading or necessarily an OS-cold process. The <5 s target is **unverified on device**.
+4. Tap **系統翻譯探測** and **Copy probe TSV** to report Android's API 31+ system translation capabilities separately from ML Kit. No compatible system service is assumed.
+
+Lite sends whole OCR blocks to the translator and keeps the original block-to-overlay mapping. Blocks retain more context than individual lines, but dense blocks can be hard to fit in the overlay. ML Kit does not provide document context, a glossary, or a Traditional Chinese target; Japanese-to-Chinese uses an English pivot. OCR, not translation, determines how well vertical text and furigana are read.
 
 ## Load the model
 

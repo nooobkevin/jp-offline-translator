@@ -12,7 +12,7 @@ work_dir="$(mktemp -d)"
 trap 'rm -rf -- "$work_dir"' EXIT
 
 kotlinc \
-    "$repo_dir/app/src/main/java/io/github/nooobkevin/jpoffline/TranslationText.kt" \
+    "$repo_dir/app/src/hymt/java/io/github/nooobkevin/jpoffline/TranslationText.kt" \
     "$smoke_dir/HostSmoke.kt" -include-runtime -d "$work_dir/host-smoke.jar"
 build_dir="${HOST_SMOKE_BUILD_DIR:-$work_dir/native}"
 cmake -S "$smoke_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release

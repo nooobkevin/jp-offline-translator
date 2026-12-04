@@ -23,7 +23,16 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;28.2.13676358 cmake;3.31.6'
           log-accepted-android-sdk-licenses: 'false'
-      - name: Verify unit tests, compile instrumented tests, and build offline Vulkan APK
-        run: ./gradlew testDebugUnitTest assembleDebugAndroidTest :app:checkDebugOfflineManifest assembleDebug
+      - name: Verify Hy-MT3 and Lite
+        run: >-
+          ./gradlew testHymtDebugUnitTest testLiteDebugUnitTest
+          assembleHymtDebugAndroidTest
+          :app:checkHymtDebugOfflineManifest :app:checkLiteDebugLiteManifest
+          lintHymtDebug lintLiteDebug assembleHymtDebug assembleLiteDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debug-apks
+          path: app/build/outputs/apk/*/debug/*.apk
+          if-no-files-found: error
       - name: Skip model smoke (no GGUF in CI)
         run: bash tools/host-smoke/run.sh

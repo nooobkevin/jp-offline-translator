@@ -59,6 +59,7 @@ internal fun ImageOverlay(
     image: OcrImage,
     translations: Map<Int, String>,
     enabled: Boolean,
+    attribution: (@Composable () -> Unit)? = null,
     onViewport: (ImageRect?) -> Unit,
 ) {
     key(image.bitmap) {
@@ -94,6 +95,7 @@ internal fun ImageOverlay(
             if (selection == null) selected = null
         }
         OverlayPreview(image.bitmap, labels, showOverlay, selection, onViewport) { selected = it }
+        if (showOverlay) attribution?.invoke()
         if (selection != null) translations[selection.index]?.let { translation ->
             val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
             ModalBottomSheet(onDismissRequest = { selected = null }) {
@@ -111,6 +113,7 @@ internal fun ImageOverlay(
                             Text(image.lines[selection.index].text)
                             Text("Translation", style = MaterialTheme.typography.labelLarge)
                             Text(translation)
+                            attribution?.invoke()
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

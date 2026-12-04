@@ -6,6 +6,10 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
+import kotlinx.coroutines.tasks.await
 import java.io.IOException
 
 internal data class OcrImage(val bitmap: Bitmap, val lines: List<OcrLine>) {
@@ -13,6 +17,36 @@ internal data class OcrImage(val bitmap: Bitmap, val lines: List<OcrLine>) {
 }
 
 internal val Bitmap.imageSize: ImageSize get() = ImageSize(width.toFloat(), height.toFloat())
+
+internal suspend fun recognizeJapanese(bitmap: Bitmap, wholeBlocks: Boolean = false): List<OcrLine> {
+    val recognizer = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
+    val result = try {
+        recognizer.process(InputImage.fromBitmap(bitmap, 0)).await()
+    } finally {
+        recognizer.close()
+    }
+    return result.textBlocks.flatMapIndexed { block, recognizedBlock ->
+        val areas = if (wholeBlocks) {
+            listOf(Triple(recognizedBlock.text, recognizedBlock.boundingBox, recognizedBlock.cornerPoints))
+        } else {
+            recognizedBlock.lines.map { Triple(it.text, it.boundingBox, it.cornerPoints) }
+        }
+        areas.map { (text, box, points) ->
+            val bounds = box?.let {
+                ImageRect(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat())
+            }
+            val corners = points.orEmpty().map { ImagePoint(it.x.toFloat(), it.y.toFloat()) }
+            OcrLine(
+                text,
+                box?.left ?: corners.minOfOrNull { it.x.toInt() } ?: 0,
+                box?.top ?: corners.minOfOrNull { it.y.toInt() } ?: 0,
+                box?.bottom ?: corners.maxOfOrNull { it.y.toInt() } ?: 0,
+                overlayRegion(bounds, corners),
+                block,
+            )
+        }
+    }
+}
 
 internal fun decodeOcrBitmap(resolver: ContentResolver, uri: Uri): Bitmap {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }

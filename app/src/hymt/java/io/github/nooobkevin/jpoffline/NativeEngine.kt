@@ -78,7 +78,24 @@ internal object ResidentInference {
     }
 }
 
-internal class NativeEngine {
+internal data class NativeSetup(val path: String, val config: RunConfig)
+
+internal data class NativeTranslation(
+    val prompt: String,
+    val threads: Int,
+    val cap: Int,
+    val prefix: String,
+    val tuning: CpuTuning,
+    val greedy: Boolean,
+    val detailed: Boolean,
+    val onCpuFallback: (BackendStatus.Cpu) -> Unit,
+    val sink: NativeEngine.TokenSink,
+)
+
+internal class NativeEngine : TranslationEngine<NativeSetup, BackendStatus, NativeTranslation, InferenceStats> {
+    override val id = 0
+    override fun supports(setup: NativeSetup): Boolean = setup.path.isNotBlank()
+
     private var handle = 0L
     @Volatile private var cancelled = false
     private val backend = BackendSelection()
@@ -111,7 +128,7 @@ internal class NativeEngine {
     fun isResident(path: String, config: RunConfig) =
         backend.isResident(path, config.backend, config.extraCpuBuffers)
 
-    fun load(path: String, config: RunConfig): BackendStatus =
+    override fun prepare(setup: NativeSetup): BackendStatus = with(setup) {
         backend.load(
             path, config.backend, false, ::isCancelled,
             loadCpu = { loadCpu(path, config.threads, config.extraCpuBuffers) },
@@ -121,6 +138,7 @@ internal class NativeEngine {
             },
             extraBuffers = config.extraCpuBuffers,
         )
+    }
 
     private fun loadCpu(path: String, threads: Int, extraBuffers: Boolean = true) {
         load(start(), path.encodeToByteArray(), false, threads, extraBuffers)
@@ -140,14 +158,16 @@ internal class NativeEngine {
         detailed: Boolean = false,
         onCpuFallback: (BackendStatus.Cpu) -> Unit,
         sink: TokenSink,
-    ): InferenceStats {
+    ): InferenceStats = translate(NativeTranslation(prompt, threads, cap, prefix, tuning, greedy, detailed, onCpuFallback, sink))
+
+    override fun translate(input: NativeTranslation): InferenceStats = with(input) {
         val body = prompt.encodeToByteArray()
         val sharedPrefix = prefix.encodeToByteArray()
         val stats = backend.translate(::isCancelled, ::unload, { loadCpu(it, threads) }, onCpuFallback, sink::onBytes) { emit ->
             translate(start(), body, threads, cap, sharedPrefix, tuning.batchThreads, tuning.microbatch,
                 tuning.residentPool, tuning.bigCores, tuning.flashAuto, greedy, detailed, TokenSink(emit))
         }
-        return InferenceStats(
+        InferenceStats(
             stats[0], stats[1], stats[2], stats[3] != 0.0, stats[4].toInt(), stats[5].toInt(),
             stats[6], stats[7], stats[8].toInt(), stats[9], stats[10], stats[11], stats[12], stats[13],
             stats.copyOfRange(14, stats.size),
