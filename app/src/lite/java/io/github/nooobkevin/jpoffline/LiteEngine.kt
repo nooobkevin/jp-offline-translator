@@ -69,11 +69,15 @@ internal class MlKitEngine(private val backend: LiteBackend) : LiteEngine {
     }
 }
 
+internal enum class LiteTrial(val code: Int, val label: String) {
+    Capture(-1, "capture"), NewClient(0, "new client"), WarmFirst(1, "warm 1/2"), WarmRepeat(2, "warm 2/2"),
+}
+
 internal data class LiteBenchmarkRow(
     val engine: Int,
     val target: Int,
     val photo: Boolean,
-    val trial: Int,
+    val trial: LiteTrial,
     val units: Int,
     val ocrMs: Long,
     val translationMs: Long,
@@ -107,7 +111,7 @@ internal fun List<LiteBenchmarkRow>.liteTsv(): String = buildString {
     for (row in this@liteTsv) {
         with(row) {
             append('\n')
-            append((listOf(engine, target, if (photo) 1 else 0, trial, units, ocrMs, translationMs,
+            append((listOf(engine, target, if (photo) 1 else 0, trial.code, units, ocrMs, translationMs,
                 totalMs, if (ok) 1 else 0) + stages.numbers() + workers).joinToString("\t"))
         }
     }

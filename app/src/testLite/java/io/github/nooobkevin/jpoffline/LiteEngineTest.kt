@@ -1,8 +1,10 @@
 package io.github.nooobkevin.jpoffline
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -100,17 +102,35 @@ class LiteEngineTest {
         }
         assertEquals(4, peak)
         assertEquals(blocks.map { it * 3 }, output)
+        assertEquals(translateBlocks(blocks, 1) { it * 3 }, output)
+    }
+
+    @Test fun freeWorkerStartsNextBlockBeforeSlowFirstBlockFinishes() = runBlocking {
+        val laterStarted = CompletableDeferred<Unit>()
+        val blocks = listOf("架空一", "架空二", "架空三", "架空四", "架空五")
+        val parallel = withTimeout(5_000) {
+            translateBlocks(blocks, 4) { block ->
+                if (block == blocks.first()) laterStarted.await()
+                if (block == blocks.last()) laterStarted.complete(Unit)
+                "translated:$block"
+            }
+        }
+        assertEquals(translateBlocks(blocks, 1) { "translated:$it" }, parallel)
     }
 
     @Test fun benchmarkAndProbeTsvOnlyHaveNumericData() {
         val rows = listOf(
-            LiteBenchmarkRow(1, 1, true, -1, 3, 10, 25, 37, true,
+            LiteBenchmarkRow(1, 1, true, LiteTrial.Capture, 3, 10, 25, 37, true,
                 LiteStages(401, 730, 200, 19, 25, 10, 54, 1600, 900, 478, 10)),
-            LiteBenchmarkRow(1, 2, false, 1, 0, 0, -1, 4, false),
+            LiteBenchmarkRow(1, 2, false, LiteTrial.NewClient, 0, 0, -1, 4, false),
         )
         val lines = rows.liteTsv().lines()
         assertTrue(lines.first().startsWith("engine\t"))
         assertEquals("1\t1\t1\t-1\t3\t10\t25\t37\t1\t401\t730\t200\t19\t25\t10\t54\t1600\t900\t478\t10\t4", lines[1])
+        assertEquals("trial", lines.first().split('\t')[3])
+        assertEquals("0", lines[2].split('\t')[3])
+        assertEquals("new client", LiteTrial.NewClient.label)
+        assertEquals(listOf(-1, 0, 1, 2), LiteTrial.entries.map(LiteTrial::code))
         assertEquals(listOf("-1", "4"), lines[2].split('\t').takeLast(2))
         assertTrue(lines.drop(1).all { it.split('\t').size == lines[0].split('\t').size })
         val probe = SystemProbe(35, true, false, -1, -2).tsv()

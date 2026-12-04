@@ -19,6 +19,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
@@ -28,6 +29,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.roundToInt
 
 private const val LiteImageEdge = 1600
+private const val PhotoPackWaitMs = 5_000L
 
 internal enum class LiteSource(val label: String) { Detect("✦ Detect language"), Japanese("Japanese") }
 
@@ -53,7 +55,27 @@ internal data class LiteState(
     val rows: List<LiteBenchmarkRow> = emptyList(),
     val probe: SystemProbe? = null,
 ) {
-    val ready get() = target.packs.all { packs[it]?.stage == PackStage.Ready }
+    val ready get() = readyFor(target)
+    fun readyFor(target: LiteTarget) = target.packs.all { packs[it]?.stage == PackStage.Ready }
+}
+
+internal enum class PhotoPacks { Ready, Unavailable, TimedOut }
+
+internal suspend fun StateFlow<LiteState>.awaitPhotoPacks(
+    target: LiteTarget,
+    onWaiting: () -> Unit,
+    refresh: suspend () -> Unit,
+    timeoutMs: Long = PhotoPackWaitMs,
+): PhotoPacks {
+    val initial = value
+    val settled = if (target.packs.any { initial.packs[it]?.stage == PackStage.Checking }) {
+        onWaiting()
+        withTimeoutOrNull(timeoutMs) {
+            refresh()
+            first { !it.packsBusy }
+        } ?: return PhotoPacks.TimedOut
+    } else initial
+    return if (settled.readyFor(target)) PhotoPacks.Ready else PhotoPacks.Unavailable
 }
 
 private object LiteRuntime {
@@ -90,14 +112,9 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
         var token: Long = -1,
     )
 
-    fun opened(at: Long) {
-        opened = at
-        previewMs = -1
-        processToPreviewMs = -1
-        warmupDoneMs = -1
-        warmupMs = -1
-        warmup?.cancel()
-        warmup = null
+    fun recordOpen(at: Long): Long {
+        if (opened < 0) opened = at
+        return opened
     }
 
     fun startWarmup(at: Long, previewReady: Boolean) {
@@ -241,14 +258,19 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
         capture.ocrDone = now()
         capture.units = image.lines.size
         mutable.update { it.copy(photo = LitePhoto(image, it.target)) }
-        if (image.lines.isNotEmpty() && capture.target.packs.any { mutable.value.packs[it]?.stage == PackStage.Checking }) {
-            refreshPacks()
-            state.first { !it.packsBusy }
+        if (image.lines.isEmpty()) {
+            mutable.update { it.copy(status = "No Japanese text found.") }
+            return
         }
-        when {
-            image.lines.isEmpty() -> mutable.update { it.copy(status = "No Japanese text found.") }
-            mutable.value.ready -> translatePhoto(image, capture.target, LiteRuntime.engine, capture)
-            else -> mutable.update { it.copy(status = "Download the offline language packs to translate.") }
+        when (state.awaitPhotoPacks(capture.target,
+            onWaiting = { mutable.update { it.copy(status = "Checking offline language packs…") } },
+            refresh = ::refreshPacks,
+        )) {
+            PhotoPacks.Ready -> translatePhoto(image, capture.target, LiteRuntime.engine, capture)
+            PhotoPacks.Unavailable -> mutable.update { it.copy(status = "Download the offline language packs to translate.") }
+            PhotoPacks.TimedOut -> mutable.update {
+                it.copy(status = "Waiting for offline packs timed out. Check pack status or reopen the photo.")
+            }
         }
     }
 
@@ -313,7 +335,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
         val bitmap = current.photo?.image?.bitmap
         val capture = latestCapture?.takeIf { it.bitmap === bitmap }
         val observed = capture?.let {
-            LiteBenchmarkRow(1, it.target.id, true, -1, it.units, -1,
+            LiteBenchmarkRow(1, it.target.id, true, LiteTrial.Capture, it.units, -1,
                 elapsed(it.ocrDone, it.translationDone), elapsed(it.started, it.translationDone),
                 it.translationDone >= 0, stages().copy(
                     captureToOcrMs = elapsed(it.started, it.ocrDone),
@@ -330,7 +352,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
             val backend = MlKitBackend(workers)
             val engine = MlKitEngine(backend)
             try {
-                for (trial in 0..2) {
+                for (trial in listOf(LiteTrial.NewClient, LiteTrial.WarmFirst, LiteTrial.WarmRepeat)) {
                     val start = now()
                     var ocrDone = -1L
                     var translationDone = -1L

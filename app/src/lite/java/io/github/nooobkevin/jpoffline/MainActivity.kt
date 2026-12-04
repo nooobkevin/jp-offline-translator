@@ -62,11 +62,11 @@ class MainActivity : ComponentActivity() {
     private val model by viewModels<LiteModel>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        val opened = SystemClock.elapsedRealtime()
+        val entered = SystemClock.elapsedRealtime()
         super.onCreate(savedInstanceState)
         val bar = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         enableEdgeToEdge(bar, bar)
-        model.opened(opened)
+        val opened = model.recordOpen(entered)
         if (savedInstanceState == null) acceptShare(intent)
         setContent { LiteTheme { LiteApp(model, opened, ::finish) } }
     }
@@ -112,7 +112,7 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
     }
     BackHandler(enabled = !live || state.busy, onBack = back)
     LaunchedEffect(opened) {
-        delay(1_500)
+        delay((1_500 - (SystemClock.elapsedRealtime() - opened)).coerceAtLeast(0))
         model.startWarmup(opened, previewReady = false)
     }
     val controls: @Composable (CameraControls?, @Composable (Modifier) -> Unit) -> Unit = { camera, preview ->
@@ -249,14 +249,13 @@ private fun ToolsDialog(title: String, dismiss: () -> Unit, content: @Composable
 @Composable
 private fun BenchmarkPanel(state: LiteState, model: LiteModel) {
     Button(onClick = model::benchmark, enabled = !state.busy && state.ready) { Text("一鍵完整測試") }
-    Text("照片比較 4 與 1 個工作槽；各冷啟一次、暖啟兩次。短句另測三次。-1 = 未測得。")
+    Text("照片比較 4 與 1 個工作槽；各用新用戶端測一次、重用兩次。模型不一定是冷的。短句另測三次。-1 = 未測得。")
     if (state.busy) Text(state.status.ifBlank { "Benchmark running…" })
     if (state.rows.isNotEmpty()) {
         CopyTsv("Copy results TSV", state.rows.liteTsv(), enabled = !state.busy)
         state.rows.forEach { row ->
             val kind = if (row.photo) "Photo" else "Sentence"
-            val trial = when (row.trial) { -1 -> "capture"; 0 -> "cold"; else -> "warm ${row.trial}/2" }
-            Text("ML Kit · $kind · $trial · ×${row.workers}: ${if (row.ok) "${row.totalMs} ms" else "failed"}")
+            Text("ML Kit · $kind · ${row.trial.label} · ×${row.workers}: ${if (row.ok) "${row.totalMs} ms" else "failed"}")
         }
     }
     HorizontalDivider()

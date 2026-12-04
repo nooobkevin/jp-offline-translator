@@ -13,6 +13,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.tasks.await
+import java.util.concurrent.atomic.AtomicInteger
 
 internal class MlKitBackend(private val workers: Int = 4) : LiteBackend, AutoCloseable {
     private val manager get() = RemoteModelManager.getInstance()
@@ -60,8 +61,20 @@ internal suspend fun <Input, Output> translateBlocks(
     workers: Int,
     translate: suspend (Input) -> Output,
 ): List<Output> = coroutineScope {
-    if (workers == 1) items.map { translate(it) }
-    else items.chunked(workers).flatMap { batch -> batch.map { async { translate(it) } }.awaitAll() }
+    require(workers > 0)
+    if (workers == 1) return@coroutineScope items.map { translate(it) }
+    val next = AtomicInteger()
+    val results = arrayOfNulls<IndexedValue<Output>>(items.size)
+    List(minOf(workers, items.size)) {
+        async {
+            while (true) {
+                val index = next.getAndIncrement()
+                if (index >= items.size) break
+                results[index] = IndexedValue(index, translate(items[index]))
+            }
+        }
+    }.awaitAll()
+    results.map { checkNotNull(it).value }
 }
 
 internal fun mlKitErrorCode(error: Exception): Int =
