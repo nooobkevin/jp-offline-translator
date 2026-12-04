@@ -78,8 +78,3 @@ internal fun layoutOcr(lines: List<OcrLine>, image: ImageSize): List<OcrUnit> {
     }
     return paragraphs
 }
-
-private val extensionMisread = Regex("""(内線(?:番号)?[：:\s"'「“]*)[gｇ](?=[\s。．」"'”）)]|$)""")
-
-internal fun correctOcrText(text: String): String =
-    extensionMisread.replace(text) { it.groupValues[1] + "9" }

@@ -209,20 +209,7 @@ internal fun OverlayPreview(
                         scale(fit.scale, fit.scale)
                         clipRect(imageRect)
                         drawBitmap(bitmap, null, imageRect, bitmapPaint)
-                        overlays.forEach { overlay ->
-                            val (left, top, right, bottom) = overlay.label.box.bounds
-                            withSave {
-                                clipRect(left, top, right, bottom)
-                                background.color = overlay.label.background
-                                drawRect(left, top, right, bottom, background)
-                                drawText(
-                                    overlay.text,
-                                    left + (right - left) * 0.02f,
-                                    (top + bottom) / 2f + overlay.baselineOffset,
-                                    overlay.ink,
-                                )
-                            }
-                        }
+                        overlays.forEach { drawPreparedOverlay(it, background) }
                         selection?.bounds?.let { (left, top, right, bottom) ->
                             selectionPaint.strokeWidth = 2.dp.toPx() / fit.scale
                             drawRect(left, top, right, bottom, selectionPaint)
@@ -235,7 +222,27 @@ internal fun OverlayPreview(
     )
 }
 
-internal data class PreparedOverlay(val label: OverlayLabel, val text: String, val ink: Paint, val baselineOffset: Float)
+internal data class PreparedOverlay(
+    val label: OverlayLabel, val text: String, val ink: Paint, val baselineOffset: Float,
+    val paragraph: android.text.StaticLayout? = null,
+)
+
+internal fun android.graphics.Canvas.drawPreparedOverlay(overlay: PreparedOverlay, background: Paint) {
+    val (left, top, right, bottom) = overlay.label.box.bounds
+    withSave {
+        clipRect(left, top, right, bottom)
+        background.color = overlay.label.background
+        drawRect(left, top, right, bottom, background)
+        val paragraph = overlay.paragraph
+        if (paragraph == null) {
+            drawText(overlay.text, left + (right - left) * 0.02f,
+                (top + bottom) / 2f + overlay.baselineOffset, overlay.ink)
+        } else {
+            translate(left + (right - left) * .04f, (top + bottom - paragraph.height) / 2f)
+            paragraph.draw(this)
+        }
+    }
+}
 
 private val lineWhitespace = Regex("\\s+")
 

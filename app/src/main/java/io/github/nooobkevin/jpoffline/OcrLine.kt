@@ -9,3 +9,8 @@ internal data class OcrLine(
     val block: Int? = null,
     val sourceRows: Int = 1,
 )
+
+private val extensionMisread = Regex("""(内線(?:番号)?[：:\s"'「“]*)[gｇ](?=[\s。．」"'”）)]|$)""")
+
+internal fun correctOcrText(text: String): String =
+    extensionMisread.replace(text) { it.groupValues[1] + "9" }

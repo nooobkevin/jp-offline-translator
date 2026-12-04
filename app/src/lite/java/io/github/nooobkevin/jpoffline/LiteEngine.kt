@@ -99,6 +99,7 @@ internal data class LiteStages(
     val height: Int = -1,
     val processToPreviewMs: Long = -1,
     val captureToFreezeMs: Long = -1,
+    val groupingMs: Long = -1,
 ) {
     fun numbers() = listOf(openToPreviewMs, warmupDoneMs, warmupMs, captureToOcrMs, ocrToTranslationMs,
         translationToDrawMs, captureToDrawMs, width, height, processToPreviewMs, captureToFreezeMs)
@@ -107,12 +108,12 @@ internal data class LiteStages(
 internal fun List<LiteBenchmarkRow>.liteTsv(): String = buildString {
     append("engine\ttarget\tphoto\ttrial\tunits\tocr_ms\ttranslation_ms\ttotal_ms\tok")
     append("\topen_to_preview_ms\twarmup_done_ms\twarmup_ms\tcapture_to_ocr_ms\tocr_to_translation_ms")
-    append("\ttranslation_to_draw_ms\tcapture_to_draw_ms\twidth_px\theight_px\tprocess_to_preview_ms\tcapture_to_freeze_ms\tworkers")
+    append("\ttranslation_to_draw_ms\tcapture_to_draw_ms\twidth_px\theight_px\tprocess_to_preview_ms\tcapture_to_freeze_ms\tworkers\tgrouping_ms")
     for (row in this@liteTsv) {
         with(row) {
             append('\n')
             append((listOf(engine, target, if (photo) 1 else 0, trial.code, units, ocrMs, translationMs,
-                totalMs, if (ok) 1 else 0) + stages.numbers() + workers).joinToString("\t"))
+                totalMs, if (ok) 1 else 0) + stages.numbers() + workers + stages.groupingMs).joinToString("\t"))
         }
     }
 }
