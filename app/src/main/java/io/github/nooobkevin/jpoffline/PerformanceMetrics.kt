@@ -99,20 +99,26 @@ internal data class LoadMetrics(
     val mappedMiB: Double? = null,
     val repackedMiB: Double? = null,
     val extraBuffers: String? = null,
+    val cacheStatus: RepackCacheStatus? = null,
+    val cacheBytes: Long? = null,
+    val cacheReadMs: Double? = null,
+    val cacheWriteMs: Double? = null,
 ) {
     companion object {
         private val layout = Regex(
             """Model load: (\d+\.\d+) ms\nOpen \+ metadata: (-?\d+\.\d+) ms\nMapping \+ buffer setup: (-?\d+\.\d+) ms\n""" +
                 """Weight load \+ repack: (-?\d+\.\d+) ms\nLoad mode: (auto|none|mmap|mlock|mmap\+mlock|dio|unknown); """ +
                 """mapped (\d+\.\d+) MiB; repacked (\d+\.\d+) MiB\nWarmup: (\d+) ms \(disabled\)""" +
-                """(?:\nCPU extra buffers: (on|off|n/a))?""",
+                """(?:\nCPU extra buffers: (on|off|n/a))?""" +
+                """(?:\nRepack cache: (miss|hit|invalid|disabled); bytes (\d+); read (\d+\.\d+) ms; write (\d+\.\d+) ms)?""",
         )
 
         fun read(profile: String, loadedDuringRun: Boolean): LoadMetrics {
             val fields = layout.matchEntire(profile)?.groupValues ?: return LoadMetrics()
             fun number(index: Int) = fields[index].toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 }
             return LoadMetrics(number(1).takeIf { loadedDuringRun }, number(2), number(3), number(4),
-                number(8), fields[5], number(6), number(7), fields[9].ifEmpty { null })
+                number(8), fields[5], number(6), number(7), fields[9].ifEmpty { null },
+                RepackCacheStatus.read(fields[10]), fields[11].toLongOrNull(), number(12), number(13))
         }
     }
 }
@@ -213,6 +219,10 @@ internal data class RunMetrics(
         add("Open + metadata ms" to decimal(stages?.metadataMs))
         add("Mapping + buffer setup ms" to decimal(stages?.mapSetupMs))
         add("Weight load + repack ms" to decimal(stages?.repackMs))
+        add("Repack cache status" to (load.cacheStatus?.label ?: "n/a"))
+        add("Repack cache bytes" to (load.cacheBytes?.toString() ?: "n/a"))
+        add("Repack cache read ms" to decimal(stages?.cacheReadMs))
+        add("Repack cache write ms" to decimal(stages?.cacheWriteMs))
         add("Warmup ms (disabled)" to decimal(stages?.warmupMs))
         add("Context setup ms" to decimal(timings.contextMs))
         add("Prompt tokens" to (timings.prefillTokens + timings.reusedTokens).toString())

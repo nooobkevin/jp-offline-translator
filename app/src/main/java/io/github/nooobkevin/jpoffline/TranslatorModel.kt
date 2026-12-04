@@ -158,6 +158,15 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         File(app.filesDir, MODEL_NAME).takeIf(File::isFile)
             ?: app.getExternalFilesDir(null)?.resolve(MODEL_NAME)?.takeIf(File::isFile)
 
+    private fun repackDirectory() = File(app.filesDir, "packed-weights-v1")
+
+    fun clearRepackCache() = run("Clearing repack cache…") {
+        engine.close()
+        val directory = repackDirectory()
+        check(clearPackedWeights(directory)) { "Could not clear the repack cache." }
+        update { it.copy(lastMetrics = null, status = "Repack cache cleared. The next CPU repack-On load is a first open.") }
+    }
+
     private fun imageTerms(target: Language): List<GlossaryMatch> {
         val name = "image-terms.tsv"
         val file = File(app.filesDir, name).takeIf(File::isFile)
@@ -636,7 +645,9 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
     private fun load(config: RunConfig = mutable.value.runConfig): BackendStatus {
         val file = checkNotNull(modelFile()) { "No GGUF found. Import the model or use adb push." }
         return try {
-            engine.load(file.absolutePath, config)
+            val directory = repackDirectory()
+            if (config.extraCpuBuffers && !directory.isDirectory) directory.mkdirs()
+            engine.load(file.absolutePath, config, directory.absolutePath.takeIf { directory.isDirectory }.orEmpty())
         } finally {
             update { it.copy(actualBackend = engine.actualBackend?.format(arm64)) }
         }

@@ -2,20 +2,24 @@ package io.github.nooobkevin.jpoffline
 
 internal const val FULL_DEVICE_TEST_LABEL = "一鍵完整測試"
 internal const val FULL_DEVICE_TEST_NOTES =
-    "Benchmark repack Off first, then On. Reload does not clear Android’s filesystem cache; On-after-Off is not disk-cold."
+    "Image CPU measures model open and re-open with the packed cache kept. Clear the repack cache before timing first open. " +
+        "Benchmark repack Off first, then On. Reload does not clear Android’s filesystem cache; On-after-Off is not disk-cold."
 
 internal enum class DeviceTestScope(val key: String, val screen: Screen) {
     IMAGE("image", Screen.Image), BENCHMARK("benchmark", Screen.Benchmark),
 }
+
+internal enum class DeviceTestCacheTrial(val label: String) { OPEN("model open"), REOPEN("model re-open") }
 
 internal data class FullDeviceTestStep(
     val index: Int,
     val scope: DeviceTestScope,
     val config: RunConfig,
     val trial: BenchmarkTrial,
+    val cacheTrial: DeviceTestCacheTrial? = null,
 ) {
     val reload get() = trial == BenchmarkTrial.COLD
-    val trialLabel get() = if (scope == DeviceTestScope.IMAGE && !reload) "warm 1/1" else trial.label
+    val trialLabel get() = cacheTrial?.label ?: if (scope == DeviceTestScope.IMAGE && !reload) "warm 1/1" else trial.label
     val label get() = "${scope.screen.label} ${config.backend.name}" +
         (if (config.backend == BackendPreference.CPU) " repack-${if (config.extraCpuBuffers) "on" else "off"}" else "") +
         " $trialLabel"
@@ -32,7 +36,9 @@ internal fun fullDeviceTestPlan(hasPhoto: Boolean, current: RunConfig): List<Ful
                 add(FullDeviceTestStep(size + 1, scope, config, trial))
             }
         }
-        addSeries(DeviceTestScope.IMAGE, imageCpu, 2)
+        add(FullDeviceTestStep(1, DeviceTestScope.IMAGE, imageCpu, BenchmarkTrial.COLD, DeviceTestCacheTrial.OPEN))
+        add(FullDeviceTestStep(2, DeviceTestScope.IMAGE, imageCpu, BenchmarkTrial.WARM_FIRST))
+        add(FullDeviceTestStep(3, DeviceTestScope.IMAGE, imageCpu, BenchmarkTrial.COLD, DeviceTestCacheTrial.REOPEN))
         addSeries(DeviceTestScope.IMAGE, RunConfig(BackendPreference.GPU), 2)
         addSeries(DeviceTestScope.BENCHMARK, RunConfig(BackendPreference.CPU, 3, benchmarkCpu), 3)
         addSeries(DeviceTestScope.BENCHMARK, RunConfig(BackendPreference.CPU, 3, benchmarkCpu.copy(extraBuffers = true)), 3)
@@ -71,11 +77,20 @@ internal fun runFullDeviceTest(
 }
 
 internal data class FullDeviceTestRow(val step: FullDeviceTestStep, val metrics: RunMetrics) {
+    private fun observedTrial(): String {
+        val status = metrics.load.cacheStatus
+        if (step.cacheTrial == null || status == null) return step.trialLabel
+        if (step.cacheTrial == DeviceTestCacheTrial.OPEN && status == RepackCacheStatus.MISS) {
+            return "first open (cache miss)"
+        }
+        return "${step.trialLabel} (cache ${status.label})"
+    }
+
     fun fields(): List<Pair<String, String>> = listOf(
         "Step index" to step.index.toString(),
         "scope" to step.scope.key,
         "Config" to step.label,
-        "Trial" to step.trialLabel,
+        "Trial" to observedTrial(),
         "Requested CPU repack" to if (step.config.backend == BackendPreference.GPU) "n/a"
             else if (step.config.extraCpuBuffers) "on" else "off",
         "CPU extra buffers used" to (metrics.load.extraBuffers?.takeIf { it == "on" || it == "off" } ?: "n/a"),

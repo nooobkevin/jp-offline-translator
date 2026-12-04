@@ -18,7 +18,9 @@ int main(int argc, char **argv) {
         const CpuTuning tuning{setting("JP_CPU_BATCH_THREADS", 4), setting("JP_CPU_MICROBATCH", 256),
             setting("JP_CPU_RESIDENT_POOL", 1) != 0, false, setting("JP_CPU_FLASH_AUTO", 1) != 0};
         Inference engine;
-        std::cout << engine.load(argv[1], true) << '\0' << std::flush;
+        const auto *cache = std::getenv("JP_REGRESSION_REPACK_CACHE");
+        std::cout << engine.load(argv[1], true, nullptr, threads, LLAMA_LOAD_MODE_AUTO, true, cache ? cache : "")
+                  << '\0' << std::flush;
         for (std::string operation, prefix, body, cap; std::getline(std::cin, operation, '\0') &&
              std::getline(std::cin, prefix, '\0') &&
              std::getline(std::cin, body, '\0') && std::getline(std::cin, cap, '\0');) {

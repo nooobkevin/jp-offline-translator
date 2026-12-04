@@ -73,13 +73,15 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_setCancelled(JNIEnv *, jobject,
 
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_io_github_nooobkevin_jpoffline_NativeEngine_load(JNIEnv *env, jobject, jlong handle,
-                                                     jbyteArray path, jboolean gpu, jint threads, jboolean extra_buffers) {
+                                                     jbyteArray path, jboolean gpu, jint threads, jboolean extra_buffers,
+                                                     jbyteArray cache_directory) {
     try {
         const auto device = gpu ? vulkan_device() : nullptr;
         char description[256] = {};
         if (device) ggml_backend_vk_get_device_description(vulkan_device_index, description, sizeof(description));
         const std::string name = description;
-        const auto ms = engine(handle)->load(bytes(env, path), true, device, threads, LLAMA_LOAD_MODE_AUTO, extra_buffers);
+        const auto ms = engine(handle)->load(bytes(env, path), true, device, threads,
+            LLAMA_LOAD_MODE_AUTO, extra_buffers, bytes(env, cache_directory));
         const auto &stages = engine(handle)->load_profile();
         __android_log_print(ANDROID_LOG_INFO, tag,
             "Model ready: load_ms=%.1f open_metadata_ms=%.1f mmap_buffer_setup_ms=%.1f weight_load_repack_ms=%.1f"
@@ -157,11 +159,13 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_io_github_nooobkevin_jpoffline_NativeEngine_nativeLoadProfile(JNIEnv *env, jobject, jlong handle) {
     const auto &inference = *engine(handle);
     const auto &stages = inference.load_profile();
-    char profile[384];
+    char profile[512];
     std::snprintf(profile, sizeof(profile),
         "Model load: %.1f ms\nOpen + metadata: %.1f ms\nMapping + buffer setup: %.1f ms\nWeight load + repack: %.1f ms\n"
-        "Load mode: %s; mapped %.2f MiB; repacked %.2f MiB\nWarmup: 0 ms (disabled)\nCPU extra buffers: %s",
+        "Load mode: %s; mapped %.2f MiB; repacked %.2f MiB\nWarmup: 0 ms (disabled)\nCPU extra buffers: %s\n"
+        "Repack cache: %s; bytes %llu; read %.2f ms; write %.2f ms",
         inference.model_load_ms(), stages.metadata_ms, stages.map_setup_ms, stages.weights_ms,
-        stages.load_mode, stages.mapped_mib, stages.repacked_mib, inference.cpu_extra_buffers());
+        stages.load_mode, stages.mapped_mib, stages.repacked_mib, inference.cpu_extra_buffers(),
+        stages.cache_status, static_cast<unsigned long long>(stages.cache_bytes), stages.cache_read_ms, stages.cache_write_ms);
     return env->NewStringUTF(profile);
 }

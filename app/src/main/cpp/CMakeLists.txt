@@ -44,5 +44,8 @@ elseif(ANDROID_ABI STREQUAL "x86_64")
 endif()
 
 add_subdirectory(../../../../third_party/llama.cpp llama.cpp EXCLUDE_FROM_ALL)
+include(repack-loader-patch.cmake)
+get_filename_component(llama_root "../../../../third_party/llama.cpp" ABSOLUTE)
+hymt_patch_repack_loader("${llama_root}")
 add_library(jptranslator SHARED translator.cpp)
 target_link_libraries(jptranslator PRIVATE llama log)

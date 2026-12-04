@@ -82,6 +82,7 @@ internal class NativeEngine {
     private var handle = 0L
     @Volatile private var cancelled = false
     private val backend = BackendSelection()
+    private var cacheDirectory = ""
     val actualBackend get() = backend.actual
     var completedLoads = 0
         private set
@@ -111,19 +112,21 @@ internal class NativeEngine {
     fun isResident(path: String, config: RunConfig) =
         backend.isResident(path, config.backend, config.extraCpuBuffers)
 
-    fun load(path: String, config: RunConfig): BackendStatus =
-        backend.load(
+    fun load(path: String, config: RunConfig, cpuCacheDirectory: String): BackendStatus {
+        cacheDirectory = cpuCacheDirectory
+        return backend.load(
             path, config.backend, false, ::isCancelled,
             loadCpu = { loadCpu(path, config.threads, config.extraCpuBuffers) },
             loadVulkan = {
-                load(start(), path.encodeToByteArray(), true, config.threads, true).decodeToString()
+                load(start(), path.encodeToByteArray(), true, config.threads, true, byteArrayOf()).decodeToString()
                     .also { completedLoads++ }
             },
             extraBuffers = config.extraCpuBuffers,
         )
+    }
 
     private fun loadCpu(path: String, threads: Int, extraBuffers: Boolean = true) {
-        load(start(), path.encodeToByteArray(), false, threads, extraBuffers)
+        load(start(), path.encodeToByteArray(), false, threads, extraBuffers, cacheDirectory.encodeToByteArray())
         completedLoads++
     }
 
@@ -176,7 +179,9 @@ internal class NativeEngine {
     private external fun nativeSettings(handle: Long): String
     private external fun nativeLoadProfile(handle: Long): String
     private external fun nativePromptFits(handle: Long, body: ByteArray, prefix: ByteArray, cap: Int): Boolean
-    private external fun load(handle: Long, path: ByteArray, gpu: Boolean, threads: Int, extraBuffers: Boolean): ByteArray
+    private external fun load(
+        handle: Long, path: ByteArray, gpu: Boolean, threads: Int, extraBuffers: Boolean, cacheDirectory: ByteArray,
+    ): ByteArray
     private external fun translate(
         handle: Long,
         prompt: ByteArray,

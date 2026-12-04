@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -21,6 +22,10 @@ public:
     double weights_ms = -1;
     double mapped_mib = 0;
     double repacked_mib = 0;
+    double cache_read_ms = 0;
+    double cache_write_ms = 0;
+    uint64_t cache_bytes = 0;
+    const char *cache_status = "disabled";
     char load_mode[32] = "unknown";
 
     struct Measure {
