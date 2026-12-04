@@ -175,10 +175,11 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_nativeLoadProfile(JNIEnv *env, 
 
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_nooobkevin_jpoffline_NativeEngine_nativePrepareLines(JNIEnv *env, jobject, jlong handle,
-        jbyteArray prefix, jint threads, jint batch_threads, jint microbatch, jboolean big_cores, jboolean flash_auto) {
+        jbyteArray prefix, jint threads, jint batch_threads, jint microbatch, jboolean big_cores, jboolean flash_auto,
+        jint width) {
     try {
         engine(handle)->prepare_line_prefix(bytes(env, prefix), threads,
-            {batch_threads, microbatch, false, big_cores != 0, flash_auto != 0});
+            {batch_threads, microbatch, false, big_cores != 0, flash_auto != 0}, width);
     } catch (const std::exception &error) {
         report(env, error);
     }

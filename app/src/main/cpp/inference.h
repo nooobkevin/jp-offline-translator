@@ -30,9 +30,10 @@ class Inference {
     size_t prepared_tokens = 0;
     double prepared_ms = 0;
     int line_ubatch = 0;
+    int line_requested_ubatch = 0;
     int line_width = 0;
     int line_flash = -1;
-    bool line_flash_auto = false;
+    bool line_requested_flash_auto = false;
     std::string pool_affinity;
     std::string cpu_report;
     std::string line_cpu_report;
@@ -114,7 +115,8 @@ class Inference {
         if (!model || gpu) throw std::runtime_error("Parallel lines require a loaded CPU model.");
         const auto start = Clock::now();
         const auto ubatch = std::clamp(tuning.microbatch, 128, 512);
-        const bool rebuild = !line_context || line_ubatch != ubatch || line_flash_auto != tuning.flash_auto || line_width != width;
+        const bool rebuild = !line_context || line_requested_ubatch != ubatch ||
+            line_requested_flash_auto != tuning.flash_auto || line_width != width;
         if (rebuild) {
             prepared_tokens = 0;
             line_context.reset();
@@ -138,15 +140,16 @@ class Inference {
                 line_context.reset(llama_init_from_model(model.get(), params));
             }
             if (!line_context) throw std::runtime_error("Could not allocate the parallel translation context.");
-            line_ubatch = ubatch;
+            line_requested_ubatch = ubatch;
+            line_requested_flash_auto = tuning.flash_auto;
+            line_ubatch = llama_n_ubatch(line_context.get());
             line_width = width;
-            line_flash_auto = tuning.flash_auto;
             line_flash = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO ? flash_attention_observed : 0;
         }
         llama_set_n_threads(line_context.get(), threads, batch_threads);
         line_cpu_report = "decode_threads=" + std::to_string(threads) +
             " prefill_threads=" + std::to_string(batch_threads) +
-            " ubatch=" + std::to_string(llama_n_ubatch(line_context.get())) +
+            " ubatch=" + std::to_string(line_ubatch) +
             " pool=default affinity=" + (affinity.applied.empty() ? "system" : affinity.applied) +
             " flash=" + (line_flash < 0 ? "unreported" : line_flash ? "on" : "off") +
             " mmap=requested kv=f16 n_ctx=" + std::to_string(llama_n_ctx(line_context.get()));
@@ -232,11 +235,12 @@ public:
         line_context.reset();
     }
 
-    void prepare_line_prefix(const std::string &prefix, int threads, CpuTuning tuning) {
+    void prepare_line_prefix(const std::string &prefix, int threads, CpuTuning tuning, int width) {
+        if (width < 1 || width > max_line_sequences) throw std::runtime_error("Invalid parallel translation size.");
         prepared_tokens = 0;
         const auto batch_threads = tuning.batch_threads == 0 ? threads : std::clamp(tuning.batch_threads, 1, 8);
         const CpuAffinity affinity(tuning.big_cores, std::max(threads, batch_threads));
-        setup_lines(threads, tuning, batch_threads, affinity, 8);
+        setup_lines(threads, tuning, batch_threads, affinity, width);
         const auto tokens = user_tokens(llama_model_get_vocab(model.get()), prefix);
         if (tokens.size() >= max_context_size) throw std::runtime_error("Parallel prefix is too long.");
         llama_memory_clear(llama_get_memory(line_context.get()), false);
