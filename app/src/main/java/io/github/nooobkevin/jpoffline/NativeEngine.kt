@@ -105,6 +105,9 @@ internal class NativeEngine {
             },
         )
 
+    fun promptFits(prompt: ImagePrompt): Boolean =
+        nativePromptFits(start(), prompt.body.encodeToByteArray(), prompt.prefix.encodeToByteArray(), prompt.cap)
+
     fun translate(
         prompt: String,
         threads: Int,
@@ -139,6 +142,7 @@ internal class NativeEngine {
     private external fun setCancelled(handle: Long, cancelled: Boolean)
     private external fun nativeSettings(handle: Long): String
     private external fun nativeLoadProfile(handle: Long): String
+    private external fun nativePromptFits(handle: Long, body: ByteArray, prefix: ByteArray, cap: Int): Boolean
     private external fun load(handle: Long, path: ByteArray, gpu: Boolean, threads: Int): ByteArray
     private external fun translate(
         handle: Long,

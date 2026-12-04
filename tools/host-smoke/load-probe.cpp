@@ -1,13 +1,15 @@
 #include "inference.h"
 
 #include <iostream>
+#include <sys/resource.h>
 
 int main(int argc, char **argv) {
-    if (argc != 4) return 2;
+    if (argc != 4 && argc != 5) return 2;
     const std::string mode = argv[2];
     if (mode != "mmap" && mode != "none") return 2;
     const std::string extra = argv[3];
     if (extra != "repack" && extra != "plain") return 2;
+    const int cap = argc == 5 && std::string(argv[4]) == "large-context" ? 2048 : 128;
     llama_log_set([](ggml_log_level, const char *text, void *) {
         LoadStages::observe(text);
         observe_cpu_context(text);
@@ -27,12 +29,16 @@ int main(int argc, char **argv) {
             const auto stats = engine.translate(
                 "Translate the following text into English. Note that you should only output the translated result"
                 " without any additional explanation:\n\nすみません、駅はどこですか？",
-                4, [](const char *, int) {}, 128, {}, Inference::Sampling::Greedy,
+                4, [](const char *, int) {}, cap, {}, Inference::Sampling::Greedy,
                 LLAMA_DEFAULT_SEED, {4, 256, true, false, true});
             std::cout << "request\t" << run << '\t' << stats.context_ms << '\t' << stats.first_token_ms
                       << '\t' << stats.prefill_tokens << '\t' << stats.prefill_ms << '\t' << stats.decode_tokens
                       << '\t' << stats.decode_ms << '\t' << stats.decode_per_second << '\n';
             if (stats.hit_limit || stats.decode_tokens == 0) status = 1;
+        }
+        rusage usage{};
+        if (getrusage(RUSAGE_SELF, &usage) == 0) {
+            std::cout << "max_rss\t" << usage.ru_maxrss << '\t' << engine.cpu_settings() << '\n';
         }
     } catch (const std::exception &) {
         std::cerr << "Load probe failed.\n";

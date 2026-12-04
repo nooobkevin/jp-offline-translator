@@ -11,10 +11,10 @@ fi
 smoke_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_dir="$(cd -- "$smoke_dir/../.." && pwd -P)"
 orchestrate="$(realpath -m "$repo_dir/../hymt-android-orchestrate")"
-evidence_root="$orchestrate/evidence-overnight"
-output="$(realpath -m "${JP_EVIDENCE_DIR:-$evidence_root/a}")"
+output="$(realpath -m "${JP_EVIDENCE_DIR:-$orchestrate/evidence-overnight/a}")"
 fixtures="$(realpath "$JP_FIXTURES_DIR")"
-if [[ "$output" != "$evidence_root/"* || "$fixtures" == "$repo_dir" || "$fixtures" == "$repo_dir/"* ||
+if [[ ( "$output" != "$orchestrate/evidence-overnight/"* && "$output" != "$orchestrate/evidence-round-c/"* ) ||
+      "$fixtures" == "$repo_dir" || "$fixtures" == "$repo_dir/"* ||
       ! -f "${GGUF_PATH:-}" ]]; then
     echo "Use a private fixture directory outside the repo, offline evidence storage, and a local GGUF." >&2
     exit 2

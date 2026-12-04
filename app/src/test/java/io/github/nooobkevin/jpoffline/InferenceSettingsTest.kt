@@ -1,5 +1,6 @@
 package io.github.nooobkevin.jpoffline
 
+import android.content.ComponentCallbacks2
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -59,5 +60,18 @@ class InferenceSettingsTest {
         assertTrue(trim.end())
         trim.begin()
         assertFalse(trim.end())
+    }
+
+    @Suppress("DEPRECATION")
+    @Test fun releasesOnlyAtCriticalLevelsNotOnBackgrounding() {
+        assertTrue(shouldReleaseInference(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL))
+        assertTrue(shouldReleaseInference(ComponentCallbacks2.TRIM_MEMORY_COMPLETE))
+        for (level in listOf(
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE,
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
+            ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN,
+            ComponentCallbacks2.TRIM_MEMORY_BACKGROUND,
+            ComponentCallbacks2.TRIM_MEMORY_MODERATE,
+        )) assertFalse(shouldReleaseInference(level))
     }
 }

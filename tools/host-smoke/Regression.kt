@@ -23,12 +23,23 @@ private class RegressionEngine(executable: String, model: String, sampling: Stri
         }
     }
 
-    fun translate(prompt: ImagePrompt): Pair<List<Int>, ByteArray> {
+    private fun send(prompt: ImagePrompt, operation: String) {
+        requests.write(operation.encodeToByteArray())
+        requests.write(0)
         for (field in listOf(prompt.prefix, prompt.body, prompt.cap.toString())) {
             requests.write(field.replace('\u0000', ' ').encodeToByteArray())
             requests.write(0)
         }
         requests.flush()
+    }
+
+    fun fits(prompt: ImagePrompt): Boolean {
+        send(prompt, "fit")
+        return response() == "1"
+    }
+
+    fun translate(prompt: ImagePrompt): Pair<List<Int>, ByteArray> {
+        send(prompt, "translate")
         return response().split('\t').map(String::toInt) to response().encodeToByteArray()
     }
 
@@ -53,7 +64,7 @@ fun main(args: Array<String>) {
     val selected = args.getOrNull(6)?.toIntOrNull()?.let { samples.take(it + 1) } ?: samples
     check(selected.isNotEmpty())
     File(output).printWriter().use { metrics ->
-        metrics.println("image\tmode\tsampler\tseed\tocr_lines\ttranslated_lines\tunique_chunks\tbatches\tprefill\tdecode\tcached\tfallback_batches\tfallback_requests\tkept_original_chunks\tunchanged_lines\tglossary_hits\tglossary_expected\thost_wall_s\thost_load_ms\tvivo_cpu_cold_s\tvivo_cpu_warm_s\tmissing_rows\tamounts_preserved\tamounts_expected")
+        metrics.println("image\tmode\tsampler\tseed\tocr_lines\ttranslated_lines\tunique_chunks\tprimary_requests\tprefill\tdecode\tcached\trequests\tfallback_requests\tfallback_rows\tkept_original_chunks\tunchanged_lines\tglossary_hits\tglossary_expected\thost_wall_s\thost_load_ms\tvivo_cpu_cold_est_s\tvivo_cpu_warm_est_s\tmissing_rows\tamounts_preserved\tamounts_expected")
         val experiments = if (mode == null) {
             val formats = abFormat?.let(::listOf) ?: ImagePromptMode.entries
             formats.map { Triple(it, "greedy", "0") } +
@@ -79,9 +90,9 @@ fun main(args: Array<String>) {
                         cached += stats[2]
                         sink(text)
                         stats[3] != 0
-                    }, mode = variant, selectiveNumericRetry = mode != null) { row, value -> translations[row] = value }
+                    }, mode = variant, fits = engine::fits) { row, value -> translations[row] = value }
                     val elapsed = (System.nanoTime() - start) / 1e9
-                    val warm = prefill / 124.03 + decode / 21.89
+                    val warm = prefill / 110.0 + decode / 22.5
                     val unchanged = plan.parts.keys.count { plan.originals[it] == translations[it] }
                     val matches = plan.parts.keys.flatMap { row ->
                         glossaryMatches(listOf(plan.originals.getValue(row)), target)
@@ -91,10 +102,11 @@ fun main(args: Array<String>) {
                     val missing = plan.originals.keys.count { translations[it].isNullOrBlank() }
                     val amounts = plan.amounts.count { (row, value) -> translations[row]?.endsWith(value) == true }
                     metrics.println(listOf(sample.id, variant, sampler, seed, lines.size, plan.parts.size,
-                        plan.copies.size, plan.batches.size, prefill, decode, cached, results.fallbackBatches,
-                        results.fallbackRequests, results.keptOriginal, unchanged, hits, matches.size,
+                        plan.copies.size, results.initialRequests, prefill, decode, cached,
+                        results.initialRequests + results.fallbackRequests, results.fallbackRequests, results.fallbackRows,
+                        results.keptOriginal, unchanged, hits, matches.size,
                         (elapsed + if (index == 0) engine.loadMs / 1000 else 0.0).seconds(),
-                        if (index == 0) engine.loadMs else 0.0, (6.93 + warm).seconds(), warm.seconds(),
+                        if (index == 0) engine.loadMs else 0.0, (6.25 + warm).seconds(), warm.seconds(),
                         missing, amounts, plan.amounts.size).joinToString("\t"))
                     metrics.flush()
                     if (sample.synthetic) {

@@ -5,7 +5,7 @@ import android.app.Application
 class TranslatorApplication : Application() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        ResidentInference.requestTrim()
+        if (shouldReleaseInference(level)) ResidentInference.requestTrim()
     }
 
     @Suppress("DEPRECATION")

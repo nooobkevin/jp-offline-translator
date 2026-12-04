@@ -102,6 +102,17 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_nativeSettings(JNIEnv *env, job
     return env->NewStringUTF(engine(handle)->cpu_settings().c_str());
 }
 
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_nooobkevin_jpoffline_NativeEngine_nativePromptFits(JNIEnv *env, jobject, jlong handle,
+                                                               jbyteArray body, jbyteArray prefix, jint cap) {
+    try {
+        return engine(handle)->prompt_fits(bytes(env, body), bytes(env, prefix), cap);
+    } catch (const std::exception &error) {
+        report(env, error);
+        return false;
+    }
+}
+
 extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_io_github_nooobkevin_jpoffline_NativeEngine_translate(JNIEnv *env, jobject, jlong handle,
                                                           jbyteArray prompt, jint threads, jint cap,

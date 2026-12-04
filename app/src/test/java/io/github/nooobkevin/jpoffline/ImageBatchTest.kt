@@ -29,29 +29,29 @@ class ImageBatchTest {
         val reader = ImageBatchReader(listOf("領収書", "商品 10点")) { index, text -> entries += index to text }
         "1. 收據\n2. 商品 10 件".encodeToByteArray().forEach { reader.accept(byteArrayOf(it)) }
         assertEquals(listOf(0 to "收據"), entries)
-        assertTrue(reader.finish(false))
+        assertEquals(emptyList<Int>(), reader.finish(false))
         assertEquals(listOf(0 to "收據", 1 to "商品 10 件"), entries)
     }
 
     @Test
-    fun rejectsMissingExtraMisnumberedTruncatedAndNumberChangingRows() {
+    fun findsMissingAmbiguousTruncatedAndNumberChangingRows() {
         val sources = List(8) { "領収書" } + "商品 10点"
         val valid = (List(8) { "${it + 1}. Receipt" } + "9. 10 items").joinToString("\n")
         val invalid = listOf(
-            valid.removeSuffix("\n9. 10 items"),
-            "$valid\nAnything else",
-            valid.replace("9.", "8."),
-            valid.replace("10 items", "11 items"),
-            valid.replace("1.", "Receipt"),
+            valid.removeSuffix("\n9. 10 items") to listOf(8),
+            "$valid\nAnything else" to listOf(8),
+            valid.replace("9.", "8.") to listOf(7, 8),
+            valid.replace("10 items", "11 items") to listOf(8),
+            valid.replace("1.", "Receipt") to listOf(0),
         )
-        for (text in invalid) {
+        for ((text, expected) in invalid) {
             val parser = ImageBatchReader(sources) { _, _ -> }
             parser.accept(text.encodeToByteArray())
-            assertFalse(text, parser.finish(false))
+            assertEquals(expected, parser.finish(false))
         }
         val parser = ImageBatchReader(sources) { _, _ -> }
         parser.accept(valid.encodeToByteArray())
-        assertFalse(parser.finish(true))
+        assertEquals(listOf(8), parser.finish(true))
     }
 
     @Test
@@ -60,48 +60,76 @@ class ImageBatchTest {
         val viewport = ImageRect(0f, 35f, 100f, 60f)
         assertEquals(listOf(2, 0, 1), visibleFirst(lines, viewport))
         val plan = imageBatchPlan(lines, viewport)
-        assertEquals(listOf(listOf("合計", "領収書")), plan.batches)
+        assertEquals(listOf("合計", "領収書"), plan.copies.keys.toList())
         val outputs = mutableListOf<Pair<Int, String>>()
         val result = runImageBatches(plan, Language.English, {}, { _, sink ->
             sink("1. Total\n2. Receipt".encodeToByteArray())
             false
         }) { index, text -> outputs += index to text }
         assertEquals(listOf(2 to "Total　￥250", 0 to "Total　￥500", 1 to "Receipt"), outputs)
+        assertEquals(1, result.initialRequests)
         assertEquals(0, result.fallbackRequests)
     }
 
     @Test
-    fun onlyRetriesBadBatchAndKeepsOneExactChinesePrefix() {
-        val sources = listOf("領収書", "小計", "割引", "合計")
+    fun retriesOnlyUnalignedRowsTogetherAndUsesTheOfficialTemplate() {
+        val sources = listOf("駅", "改札", "出口", "入口")
         val plan = imageBatchPlan(sources.mapIndexed { index, text -> line(text, index * 20) }, null)
-            .copy(batches = sources.chunked(2))
         val prompts = mutableListOf<ImagePrompt>()
         val outputs = sortedMapOf<Int, String>()
-        val replies = listOf("1. 收據\n2. 小計", "1. 折扣", "折扣", "合計")
+        val replies = listOf("4. 入口\n1. 車站", "1. 驗票口\n2. 出口")
         val result = runImageBatches(plan, Language.TraditionalChinese, {}, { prompt, sink ->
             val reply = replies[prompts.size]
             prompts += prompt
             sink(reply.encodeToByteArray())
             false
         }) { index, text -> outputs[index] = text }
-        assertEquals(4, prompts.size)
-        assertEquals(listOf(prompts.first().prefix), prompts.take(2).map { it.prefix }.distinct())
-        assertEquals(listOf("割引", "合計"), prompts.drop(2).map { it.body.substringAfterLast("\n\n") })
-        assertEquals(listOf("收據", "小計", "折扣", "合計"), outputs.values.toList())
-        assertEquals(ImageBatchResult(1, 2, false), result)
+        assertEquals(2, prompts.size)
+        assertEquals("【背景信息】\n", prompts.first().prefix)
+        assertTrue(prompts.first().body.contains("\n\n请结合背景信息将以下文本翻译为繁体中文。\n\n【待翻译文本】\n"))
+        assertEquals("1. 改札\n2. 出口", prompts.last().body.substringAfterLast("【待翻译文本】\n"))
+        assertEquals(listOf("車站", "驗票口", "出口", "入口"), outputs.values.toList())
+        assertEquals(ImageBatchResult(1, 1, 2, false), result)
+    }
+
+    @Test
+    fun findsLargestFittingChunksWhenWholePhotoDoesNotFit() {
+        val plan = imageBatchPlan(List(7) { index -> line("駅 $index", index * 20) }, null)
+        val sizes = mutableListOf<Int>()
+        val result = runImageBatches(plan, Language.English, {}, translate = { request, sink ->
+            val rows = request.body.substringAfterLast("[Source Text]\n").lines()
+            sizes += rows.size
+            sink(rows.joinToString("\n") { it.replace("駅", "Station") }.encodeToByteArray())
+            false
+        }, fits = { it.body.substringAfterLast("[Source Text]\n").lines().size <= 3 }) { _, _ -> }
+        assertEquals(listOf(3, 3, 1), sizes)
+        assertEquals(ImageBatchResult(3, 0, 0, false), result)
+    }
+
+    @Test
+    fun unalignedPhotoNeverFallsBackToAFullPerLineRerun() {
+        val plan = imageBatchPlan(List(5) { line("駅 $it", it * 20) }, null)
+        val outputs = sortedMapOf<Int, String>()
+        val result = runImageBatches(plan, Language.English, {}, { _, _ -> false }) { index, text ->
+            outputs[index] = text
+        }
+        assertEquals(plan.originals, outputs)
+        assertEquals(ImageBatchResult(1, 1, 5, false, 5), result)
     }
 
     @Test
     fun usesActualAdjacentLinesAndIncludesOnlyMatchedTerms() {
         val source = listOf("前の行", "キャンメイク アイライナー", "お預り　￥500", "後の行")
-        val plan = imageBatchPlan(source.mapIndexed { index, text -> line(text, index * 20) }, null)
-            .copy(batches = listOf(source.subList(1, 2) + "お預り"))
+        val plan = imageBatchPlan(source.mapIndexed { index, text -> line(text, index * 20) }, ImageRect(0f, 15f, 100f, 52f))
         var prompt: ImagePrompt? = null
         val result = runImageBatches(plan, Language.SimplifiedChinese, {}, { request, sink ->
-            prompt = request
-            sink("1. CANMAKE 眼线笔\n2. 保留".encodeToByteArray())
+            if (prompt == null) {
+                prompt = request
+                sink("1. CANMAKE 眼线笔\n2. 保留".encodeToByteArray())
+            } else sink("1. 前一行\n2. 后一行".encodeToByteArray())
             false
-        }, mode = ImagePromptMode.Structured) { index, text ->
+        }, mode = ImagePromptMode.Structured,
+            fits = { it.body.substringAfterLast("【待翻译文本】\n").lines().size <= 2 }) { index, text ->
             if (index == 2) assertEquals("实收　￥500", text)
         }
         assertEquals("【背景信息】\n", prompt?.prefix)
@@ -110,14 +138,14 @@ class ImageBatchTest {
         assertTrue(body.contains("参考下面的翻译：\nお預り 翻译成 实收"))
         assertTrue(body.contains("キャンメイク 翻译成 CANMAKE"))
         assertFalse(body.contains("ロート"))
-        assertEquals(0, result.fallbackBatches)
+        assertEquals(0, result.fallbackRows)
     }
 
     @Test
     fun rejectsMissingMiddleNumberEvenWithTheRightRowCount() {
         val parser = ImageBatchReader(listOf("駅", "改札", "出口")) { _, _ -> }
         parser.accept("1. Station\nGate\n3. Exit".encodeToByteArray())
-        assertFalse(parser.finish(false))
+        assertEquals(listOf(0, 1), parser.finish(false))
     }
 
     @Test
@@ -131,7 +159,7 @@ class ImageBatchTest {
             false
         }) { index, text -> output[index] = text }
         assertEquals(listOf("Receipt", "Phone 1234", "5 items"), output.values.toList())
-        assertEquals(0, result.fallbackBatches)
+        assertEquals(1, result.fallbackRows)
         assertEquals(1, result.fallbackRequests)
     }
 

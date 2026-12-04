@@ -314,14 +314,17 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         }
         update { it.copy(imageOutput = "", imageTranslations = emptyMap(), progress = 0f) }
         var ready = false
+        fun ensureLoaded() {
+            if (ready) return
+            if (engine.actualBackend == null) update { it.copy(status = "Loading model…") }
+            load()
+            ready = true
+        }
         val result = runImageBatches(
             plan, target, ::checkCancelled,
+            fits = { prompt -> ensureLoaded(); engine.promptFits(prompt) },
             translate = { prompt, sink ->
-                if (!ready) {
-                    if (engine.actualBackend == null) update { it.copy(status = "Loading model…") }
-                    load()
-                    ready = true
-                }
+                ensureLoaded()
                 val stats = engine.translate(prompt.body, threads, prompt.cap, prompt.prefix, tuning) { sink(it) }
                 checkCancelled()
                 loadMs = stats.loadMs
@@ -343,7 +346,8 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         val loads = engine.completedLoads - loadsBefore
         Log.i("JPTranslator", "Image: wall_ms=$elapsed lines=$total loads=$loads load_ms=${if (loads == 0) 0.0 else loadMs}" +
             " prefill_tokens=$prefillTokens prefill_ms=$prefillMs decode_tokens=$decodeTokens decode_ms=$decodeMs" +
-            " reused_tokens=$reusedTokens fallback_batches=${result.fallbackBatches} retries=${result.fallbackRequests}" +
+            " reused_tokens=$reusedTokens requests=${result.initialRequests + result.fallbackRequests}" +
+            " primary_requests=${result.initialRequests} retries=${result.fallbackRequests} fallback_rows=${result.fallbackRows}" +
             " kept_original_chunks=${result.keptOriginal} context_ms=$contextMs ${if (ready) engine.settingsUsed else ""}")
         val duration = String.format(Locale.US, "%.2f s", elapsed / 1000.0)
         update {

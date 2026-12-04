@@ -10,6 +10,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -17,7 +18,9 @@ class Inference {
     using Clock = std::chrono::steady_clock;
     using Context = std::unique_ptr<llama_context, decltype(&llama_free)>;
     using Pool = std::unique_ptr<ggml_threadpool, decltype(&ggml_threadpool_free)>;
-    static constexpr int context_size = 2048;
+    static constexpr int base_context_size = 2048;
+    static constexpr int max_context_size = 4096;
+    static constexpr int max_generation = 2048;
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model{nullptr, llama_model_free};
     Pool pool{nullptr, ggml_threadpool_free};
     Context context{nullptr, llama_free};
@@ -51,14 +54,30 @@ class Inference {
         return tokens;
     }
 
+    static std::vector<llama_token> user_tokens(const llama_vocab *vocab, const std::string &prefix) {
+        auto tokens = tokenize(vocab, "<｜hy_begin▁of▁sentence｜><｜hy_User｜>", true);
+        if (!prefix.empty()) {
+            const auto instruction = tokenize(vocab, prefix, false);
+            tokens.insert(tokens.end(), instruction.begin(), instruction.end());
+        }
+        return tokens;
+    }
+
+    static std::vector<llama_token> assistant_input(const llama_vocab *vocab, const std::string &prompt) {
+        auto tokens = tokenize(vocab, prompt, false);
+        const auto suffix = tokenize(vocab, "<｜hy_Assistant｜>", true);
+        tokens.insert(tokens.end(), suffix.begin(), suffix.end());
+        return tokens;
+    }
+
     void check_cancelled() const {
         if (cancelled.load()) throw std::runtime_error("Cancelled.");
     }
 
-    Context make_context(int threads, int batch_threads, int ubatch, bool enable_auto) {
+    Context make_context(int size, int threads, int batch_threads, int ubatch, bool enable_auto) {
         auto params = llama_context_default_params();
-        params.n_ctx = context_size;
-        params.n_batch = context_size;
+        params.n_ctx = size;
+        params.n_batch = size;
         params.n_ubatch = ubatch;
         params.n_threads = threads;
         params.n_threads_batch = batch_threads;
@@ -99,6 +118,14 @@ public:
     const std::string &cpu_settings() const { return cpu_report; }
     const LoadStages &load_profile() const { return load_stages; }
 
+    bool prompt_fits(const std::string &prompt, const std::string &prefix, int cap) const {
+        check_cancelled();
+        if (!model) throw std::runtime_error("No model is loaded.");
+        const auto *vocab = llama_model_get_vocab(model.get());
+        return user_tokens(vocab, prefix).size() + assistant_input(vocab, prompt).size() +
+            std::clamp(cap, 64, max_generation) <= max_context_size;
+    }
+
     double load(const std::string &new_path, bool reload, ggml_backend_dev_t device = nullptr, int threads = 4,
                 llama_load_mode load_mode = LLAMA_LOAD_MODE_AUTO, bool extra_cpu_buffers = true) {
         check_cancelled();
@@ -132,7 +159,7 @@ public:
             check_cancelled();
             if (!model) throw std::runtime_error("Could not load GGUF. Check the file and available memory.");
             gpu = device != nullptr;
-            if (gpu) context = make_context(threads, threads, 256, true);
+            if (gpu) context = make_context(base_context_size, threads, threads, 256, true);
             check_cancelled();
         } catch (...) {
             context.reset();
@@ -155,23 +182,20 @@ public:
         const bool same_prefix = cached_prefix == shared_prefix && !prefix_tokens.empty();
         if (!same_prefix) {
             prefix_ready = false;
-            auto tokens = tokenize(vocab, "<｜hy_begin▁of▁sentence｜><｜hy_User｜>", true);
-            if (!shared_prefix.empty()) {
-                const auto instruction = tokenize(vocab, shared_prefix, false);
-                tokens.insert(tokens.end(), instruction.begin(), instruction.end());
-            }
             cached_prefix = shared_prefix;
-            prefix_tokens = std::move(tokens);
+            prefix_tokens = user_tokens(vocab, shared_prefix);
         }
         auto input = prefix_tokens;
-        const auto text = tokenize(vocab, prompt, false);
-        const auto suffix = tokenize(vocab, "<｜hy_Assistant｜>", true);
+        const auto text = assistant_input(vocab, prompt);
         input.insert(input.end(), text.begin(), text.end());
-        input.insert(input.end(), suffix.begin(), suffix.end());
 
-        const int capacity = context_size - static_cast<int>(input.size());
+        const int requested_budget = std::clamp(max_output, 1, max_generation);
+        const int needed = static_cast<int>(input.size()) + std::max(requested_budget, 64);
+        const int active_size = context ? static_cast<int>(llama_n_ctx(context.get())) : base_context_size;
+        const int size = needed > base_context_size ? max_context_size : active_size;
+        const int capacity = size - static_cast<int>(input.size());
         if (capacity < 64) throw std::runtime_error("Translation prompt is too long.");
-        const int budget = std::min(std::clamp(max_output, 1, 1024), capacity);
+        const int budget = std::min(requested_budget, capacity);
 
         if (gpu) tuning = {threads, 256, false, false, true};
         const auto batch_threads = tuning.batch_threads == 0 ? threads : std::clamp(tuning.batch_threads, 1, 8);
@@ -179,18 +203,18 @@ public:
         const auto ubatch = std::clamp(tuning.microbatch, 128, 512);
         const CpuAffinity affinity(tuning.big_cores, worker_count);
         const bool replace_pool = pool && (!tuning.resident_pool || pool_threads != worker_count || affinity.applied != pool_affinity);
-        const bool rebuild = !context || replace_pool ||
+        const bool rebuild = !context || size > active_size || replace_pool ||
             (!gpu && (requested_flash_auto != tuning.flash_auto || requested_microbatch != ubatch));
         if (rebuild) {
             context.reset();
             if (replace_pool) pool.reset();
             prefix_ready = false;
             try {
-                context = make_context(threads, batch_threads, ubatch, tuning.flash_auto);
+                context = make_context(size, threads, batch_threads, ubatch, tuning.flash_auto);
             } catch (const std::runtime_error &) {
                 check_cancelled();
                 if (gpu || (!tuning.flash_auto && ubatch == 256)) throw;
-                context = make_context(threads, batch_threads, 256, false);
+                context = make_context(size, threads, batch_threads, 256, false);
             }
             requested_flash_auto = tuning.flash_auto;
             requested_microbatch = ubatch;
@@ -210,7 +234,7 @@ public:
             " pool=" + (pool ? "resident" : "default") +
             " affinity=" + (affinity.applied.empty() ? "system" : affinity.applied) +
             " flash=" + (flash_used < 0 ? "unreported" : flash_used ? "on" : "off") +
-            " mmap=requested kv=f16";
+            " mmap=requested kv=f16 n_ctx=" + std::to_string(llama_n_ctx(context.get()));
         const auto memory = llama_get_memory(context.get());
         const auto reuse = prefix_ready && !shared_prefix.empty() &&
             llama_memory_seq_rm(memory, 0, prefix_tokens.size(), -1) ? prefix_tokens.size() : 0;
@@ -245,6 +269,7 @@ public:
         }
         const auto prefill_start = Clock::now();
         const int prefill_result = llama_process(context.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (gpu && prefill_result == 0) llama_synchronize(context.get());
         const double prefill_ms = elapsed(prefill_start);
         check_cancelled();
         if (prefill_result != 0) throw std::runtime_error("Prompt prefill failed.");
@@ -270,10 +295,12 @@ public:
             add_token(token, input.size() + step, true);
             const auto decode_start = Clock::now();
             const int result = llama_process(context.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (gpu && result == 0) llama_synchronize(context.get());
             decode_ms += elapsed(decode_start);
             check_cancelled();
             if (result != 0) throw std::runtime_error("Token decoding failed.");
             ++decoded;
+            if (gpu) std::this_thread::yield();
         }
         prefix_ready = true;
         const auto prefilled = input.size() - reuse;

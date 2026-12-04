@@ -19,8 +19,14 @@ int main(int argc, char **argv) {
             setting("JP_CPU_RESIDENT_POOL", 1) != 0, false, setting("JP_CPU_FLASH_AUTO", 1) != 0};
         Inference engine;
         std::cout << engine.load(argv[1], true) << '\0' << std::flush;
-        for (std::string prefix, body, cap; std::getline(std::cin, prefix, '\0') &&
+        for (std::string operation, prefix, body, cap; std::getline(std::cin, operation, '\0') &&
+             std::getline(std::cin, prefix, '\0') &&
              std::getline(std::cin, body, '\0') && std::getline(std::cin, cap, '\0');) {
+            if (operation == "fit") {
+                std::cout << engine.prompt_fits(body, prefix, std::stoi(cap)) << '\0' << std::flush;
+                continue;
+            }
+            if (operation != "translate") return 2;
             std::string output;
             const auto stats = engine.translate(body, threads,
                 [&](const char *bytes, int size) { output.append(bytes, size); },

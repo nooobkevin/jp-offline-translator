@@ -47,7 +47,6 @@ internal data class ImageBatchPlan(
     val untouched: Map<Int, String>,
     val parts: Map<Int, Int>,
     val amounts: Map<Int, String>,
-    val batches: List<List<String>>,
     val copies: Map<String, List<ImageSegment>>,
 )
 
@@ -72,62 +71,54 @@ internal fun imageBatchPlan(lines: List<OcrLine>, viewport: ImageRect?): ImageBa
         parts[index] = chunks.size
         chunks.forEachIndexed { part, chunk -> copies.getOrPut(chunk, ::mutableListOf).add(ImageSegment(index, part)) }
     }
-    val batches = mutableListOf<MutableList<String>>()
-    var bytes = 0
-    for (chunk in copies.keys) {
-        val size = chunk.encodeToByteArray().size + 6
-        if (batches.isEmpty() || bytes + size > 1_050 || batches.last().size >= 40) {
-            batches.add(mutableListOf())
-            bytes = 0
-        }
-        batches.last().add(chunk)
-        bytes += size
-    }
-    return ImageBatchPlan(originals, untouched, parts, amounts, batches, copies)
+    return ImageBatchPlan(originals, untouched, parts, amounts, copies)
 }
 
 internal class ImageBatchReader(
     private val sources: List<String>,
     private val separator: Char = '\n',
-    private val retryNumericRow: ((Int) -> Unit)? = null,
     private val emit: (Int, String) -> Unit,
 ) {
     private val pending = ByteArrayOutputStream()
-    private var next = 0
-    private var invalid = false
+    private val seen = BooleanArray(sources.size)
+    private val valid = BooleanArray(sources.size)
+    private var previous: Int? = null
 
     fun accept(bytes: ByteArray) {
         for (byte in bytes) {
-            if (byte == separator.code.toByte()) readRow() else pending.write(byte.toInt())
+            if (byte == '\n'.code.toByte() || byte == separator.code.toByte()) readRow() else pending.write(byte.toInt())
         }
     }
 
-    fun finish(hitLimit: Boolean): Boolean {
+    fun finish(hitLimit: Boolean): List<Int> {
         if (!hitLimit) readRow()
-        return !hitLimit && !invalid && next == sources.size
+        return valid.indices.filterNot { valid[it] }
     }
 
     private fun readRow() {
         val row = pending.toString(Charsets.UTF_8.name()).trim()
         pending.reset()
-        if (invalid || row.isEmpty()) return
+        if (row.isEmpty()) return
         val match = numberedRow.matchEntire(row)
         val text = match?.groupValues?.get(2)?.trim().orEmpty()
-        if (match?.groupValues?.get(1)?.toIntOrNull() != next + 1 || next >= sources.size || text.isBlank()) {
-            invalid = true
+        val index = match?.groupValues?.get(1)?.toIntOrNull()?.minus(1)
+        if (index == null) {
+            previous?.let { valid[it] = false }
+            previous = null
             return
         }
-        if (!preservesNumbers(sources[next], text)) {
-            if (retryNumericRow == null) invalid = true else retryNumericRow(next++)
-            return
-        }
-        emit(next++, text)
+        if (index !in sources.indices) return
+        previous = index
+        valid[index] = !seen[index] && text.isNotBlank() && preservesNumbers(sources[index], text)
+        seen[index] = true
+        if (valid[index]) emit(index, text)
     }
 }
 
 internal data class ImageBatchResult(
-    val fallbackBatches: Int,
+    val initialRequests: Int,
     val fallbackRequests: Int,
+    val fallbackRows: Int,
     val limited: Boolean,
     val keptOriginal: Int = 0,
 )
@@ -147,13 +138,14 @@ private fun batchPrompt(
     neighbours: List<String>,
     receipt: Boolean,
     mode: ImagePromptMode,
+    retry: Boolean,
 ): ImagePrompt {
     val zh = target.chineseName
     val separator = if (mode == ImagePromptMode.Delimiters) " | " else "\n"
     val input = batch.mapIndexed { index, text ->
         "${index + 1}. ${if (mode == ImagePromptMode.Delimiters) text.replace('|', '｜') else text}"
     }.joinToString(separator)
-    val cap = batch.sumOf { imageTokenCap(it) + 4 }.coerceAtMost(1024)
+    val cap = batch.sumOf { imageTokenCap(it) + 4 }.coerceAtMost(2048)
     val terminology = terminologyBlock(glossary, target)
     val numbered = if (zh != null) "保留所有行号，逐行翻译，不要合并或添加行。" else
         "Keep all line numbers. Translate each line without adding or merging lines."
@@ -170,23 +162,20 @@ private fun batchPrompt(
             val nearby = if (background.isEmpty()) "" else context + background.joinToString("\n", postfix = "\n")
             ImagePrompt(prefix, "\n$terminology$nearby$numbered $brand\n\n$input", cap)
         }
-        ImagePromptMode.Delimiters -> {
-            val prefix = if (zh != null) "请将以下文本准确翻译为$zh。" else
-                "Please accurately translate the following text into ${target.label}."
-            val keep = if (zh != null) "你必须在译文中保留等量的分隔符 |，绝对不可遗漏、转义或翻译该符号，并注意分隔符的位置。" else
-                "Retain the exact same number of | delimiters. Do not omit, escape, or translate them; preserve their placements."
-            val context = if (zh != null) "相邻参考行（不要输出）：\n" else "Nearby reference lines (do not output):\n"
-            val nearby = if (background.isEmpty()) "" else context + background.joinToString("\n", postfix = "\n")
-            ImagePrompt(prefix, "\n$terminology$nearby$keep\n$numbered $brand\n\n$input", cap)
-        }
-        ImagePromptMode.Structured -> {
+        ImagePromptMode.Delimiters, ImagePromptMode.Structured -> {
             val prefix = if (zh != null) "【背景信息】\n" else "[Background Information]\n"
             val task = if (zh != null) "请结合背景信息将以下文本翻译为$zh。" else
                 "Please translate the following text into ${target.label}, taking the provided background information into consideration."
             val source = if (zh != null) "【待翻译文本】" else "[Source Text]"
             val description = if (zh != null) "相邻编号行来自同一张图片。" else "Adjacent numbered lines come from the same image."
+            val keep = if (mode != ImagePromptMode.Delimiters) "" else if (zh != null) {
+                "每行之间的分隔符 | 必须原样保留。\n"
+            } else "Preserve every | separator between the numbered rows.\n"
+            val retryGuidance = if (!retry) "" else if (zh != null) {
+                "只翻译下面列出的行，保留原有数字，不要补全残缺内容。\n"
+            } else "Translate only the listed rows. Keep the original digits and do not fill in missing text.\n"
             ImagePrompt(prefix, (background + description).joinToString("\n", postfix = "\n") +
-                "$terminology$task\n$numbered $brand\n$source\n$input", cap)
+                "$numbered $brand\n$keep$retryGuidance$terminology\n$task\n\n$source\n$input", cap)
         }
     }
 }
@@ -197,7 +186,7 @@ internal fun runImageBatches(
     checkCancelled: () -> Unit,
     translate: (ImagePrompt, (ByteArray) -> Unit) -> Boolean,
     mode: ImagePromptMode = defaultImagePromptMode,
-    selectiveNumericRetry: Boolean = true,
+    fits: (ImagePrompt) -> Boolean = { true },
     publish: (Int, String) -> Unit,
 ): ImageBatchResult {
     val receipt = plan.amounts.isNotEmpty() || plan.originals.values.any { it == "領収書" || it == "レシート" }
@@ -217,42 +206,93 @@ internal fun runImageBatches(
         checkCancelled()
         publish(index, text)
     }
-    var fallbackBatches = 0
+    var initialRequests = 0
     var fallbackRequests = 0
     var limited = false
     var keptOriginal = 0
-    for (batch in plan.batches) {
+
+    fun keep(source: String) {
+        if (exactGlossaryTranslation(source, target, receipt) == null) keptOriginal++
+        complete(source, source)
+    }
+
+    fun retryOne(source: String) {
         checkCancelled()
-        val neighbours = plan.neighbourContext(batch)
-        var retries = batch
-        if (batch.size > 1 || neighbours.isNotEmpty()) {
-            val separator = if (mode == ImagePromptMode.Delimiters) '|' else '\n'
-            val mismatches = mutableListOf<Int>()
-            val numericRetry: ((Int) -> Unit)? = if (selectiveNumericRetry) { index -> mismatches.add(index) } else null
-            val parser = ImageBatchReader(batch, separator, numericRetry) { index, text -> complete(batch[index], text) }
-            val prompt = batchPrompt(batch, target, glossaryMatches(batch, target), neighbours, receipt, mode)
-            val hitLimit = translate(prompt, parser::accept)
-            if (parser.finish(hitLimit)) {
-                retries = mismatches.map(batch::get)
-            } else {
-                fallbackBatches++
-            }
-            fallbackRequests += retries.size
-        }
-        for (source in retries) {
-            checkCancelled()
-            val bytes = ByteArrayOutputStream()
-            val template = TranslationRequest(source, target)
-            val terminology = terminologyBlock(glossaryMatches(listOf(source), target), target)
-            val prefix = if (terminology.isEmpty()) template.prompt("") else terminology.substringBefore('\n') + "\n"
-            val body = if (terminology.isEmpty()) source else terminology.removePrefix(prefix) + template.prompt(source)
-            val hitLimit = translate(ImagePrompt(prefix, body, imageTokenCap(source))) { bytes.write(it) }
-            limited = limited || hitLimit
-            val output = bytes.toString(Charsets.UTF_8.name()).trim()
-            val usable = !hitLimit && output.isNotBlank() && '\n' !in output && preservesNumbers(source, output)
-            if (!usable && exactGlossaryTranslation(source, target, receipt) == null) keptOriginal++
-            complete(source, if (usable) output else source)
+        val bytes = ByteArrayOutputStream()
+        val template = TranslationRequest(source, target)
+        val terminology = terminologyBlock(glossaryMatches(listOf(source), target), target)
+        val prefix = if (terminology.isEmpty()) template.prompt("") else terminology.substringBefore('\n') + "\n"
+        val body = if (terminology.isEmpty()) source else terminology.removePrefix(prefix) + template.prompt(source)
+        fallbackRequests++
+        val hitLimit = translate(ImagePrompt(prefix, body, imageTokenCap(source))) { bytes.write(it) }
+        limited = limited || hitLimit
+        val output = bytes.toString(Charsets.UTF_8.name()).trim()
+        if (!hitLimit && output.isNotBlank() && '\n' !in output && preservesNumbers(source, output)) {
+            complete(source, output)
+        } else {
+            keep(source)
         }
     }
-    return ImageBatchResult(fallbackBatches, fallbackRequests, limited, keptOriginal)
+
+    fun partitions(rows: List<String>, format: ImagePromptMode, includeNeighbours: Boolean) = sequence {
+        var start = 0
+        while (start < rows.size) {
+            checkCancelled()
+            val maximum = (rows.size - start).coerceAtMost(999)
+            fun prompt(size: Int): ImagePrompt {
+                val batch = rows.subList(start, start + size)
+                val neighbours = if (includeNeighbours) plan.neighbourContext(batch) else emptyList()
+                return batchPrompt(batch, target, glossaryMatches(batch, target), neighbours, receipt, format,
+                    retry = !includeNeighbours)
+            }
+            var size = maximum
+            var request = prompt(size)
+            if (!fits(request)) {
+                var low = 1
+                var high = maximum - 1
+                size = 0
+                while (low <= high) {
+                    val middle = (low + high) / 2
+                    val candidate = prompt(middle)
+                    if (fits(candidate)) {
+                        size = middle
+                        request = candidate
+                        low = middle + 1
+                    } else high = middle - 1
+                }
+                check(size > 0) { "A photo row exceeds the translation context." }
+            }
+            yield(rows.subList(start, start + size) to request)
+            start += size
+        }
+    }
+
+    fun infer(rows: List<String>, format: ImagePromptMode, prompt: ImagePrompt): List<String> {
+        val separator = if (format == ImagePromptMode.Delimiters) '|' else '\n'
+        val parser = ImageBatchReader(rows, separator) { index, text -> complete(rows[index], text) }
+        val hitLimit = translate(prompt, parser::accept)
+        limited = limited || hitLimit
+        return parser.finish(hitLimit).map(rows::get)
+    }
+
+    val unresolved = mutableListOf<String>()
+    for ((rows, prompt) in partitions(plan.copies.keys.toList(), mode, includeNeighbours = true)) {
+        initialRequests++
+        unresolved += infer(rows, mode, prompt)
+    }
+    val retries = unresolved.filter { source ->
+        val known = exactGlossaryTranslation(source, target, receipt)
+        if (known != null) complete(source, known)
+        known == null
+    }
+    if (retries.size == 1) {
+        retryOne(retries.single())
+    } else {
+        val retryMode = ImagePromptMode.Structured
+        for ((rows, prompt) in partitions(retries, retryMode, includeNeighbours = false)) {
+            fallbackRequests++
+            infer(rows, retryMode, prompt).forEach(::keep)
+        }
+    }
+    return ImageBatchResult(initialRequests, fallbackRequests, unresolved.size, limited, keptOriginal)
 }
