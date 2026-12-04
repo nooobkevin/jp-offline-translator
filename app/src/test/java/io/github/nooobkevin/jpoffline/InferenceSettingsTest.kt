@@ -7,6 +7,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InferenceSettingsTest {
+    @Test fun warmDraftingIsNotAnAppDefault() {
+        val config = TranslatorState().runConfig
+        assertEquals(BackendPreference.CPU, config.backend)
+        assertTrue(config.extraCpuBuffers)
+        assertEquals(WarmMode.DEFAULT, config.warmMode)
+        assertEquals(listOf(0, 1, 2), WarmMode.entries.map { it.nativeCode })
+    }
+
     private class FakePreferences(private val values: MutableMap<String, Any>) : BackendPreferences {
         override fun read(key: String) = values[key] as String?
         override fun update(key: String, value: String, removeKey: String) {

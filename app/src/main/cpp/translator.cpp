@@ -121,7 +121,7 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_translate(JNIEnv *env, jobject,
                                                           jbyteArray prefix, jint batch_threads, jint microbatch,
                                                           jboolean resident_pool, jboolean big_cores,
                                                           jboolean flash_auto, jboolean greedy,
-                                                          jboolean detailed, jobject sink) {
+                                                          jboolean detailed, jint warm_mode, jobject sink) {
     try {
         const auto method = env->GetMethodID(env->GetObjectClass(sink), "onBytes", "([B)V");
         if (!method) return nullptr;
@@ -133,13 +133,15 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_translate(JNIEnv *env, jobject,
             env->DeleteLocalRef(array);
             if (env->ExceptionCheck()) throw std::runtime_error("Could not stream token.");
         }, cap, bytes(env, prefix), greedy ? Inference::Sampling::Greedy : Inference::Sampling::Automatic, LLAMA_DEFAULT_SEED,
-            {batch_threads, microbatch, resident_pool != 0, big_cores != 0, flash_auto != 0}, detailed != 0);
+            {batch_threads, microbatch, resident_pool != 0, big_cores != 0, flash_auto != 0}, detailed != 0, nullptr,
+            static_cast<Inference::WarmMode>(warm_mode));
         const jdouble values[] = {stats.load_ms, stats.prefill_per_second, stats.decode_per_second,
                                   stats.hit_limit ? 1.0 : 0.0,
                                   static_cast<double>(stats.prefill_tokens), static_cast<double>(stats.decode_tokens),
                                   stats.prefill_ms, stats.decode_ms, static_cast<double>(stats.reused_tokens), stats.context_ms,
                                   stats.first_token_ms, stats.sampling_ms,
-                                  stats.gpu_prefill_wait_ms, stats.gpu_decode_wait_ms};
+                                  stats.gpu_prefill_wait_ms, stats.gpu_decode_wait_ms,
+                                  static_cast<double>(stats.draft_proposed), static_cast<double>(stats.draft_accepted)};
         const auto count = sizeof(values) / sizeof(*values);
         auto result = env->NewDoubleArray(count + stats.decode_samples.size());
         if (result) {

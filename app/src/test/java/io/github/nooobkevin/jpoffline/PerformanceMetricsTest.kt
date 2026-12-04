@@ -78,10 +78,14 @@ class PerformanceMetricsTest {
     @Test fun collectorAddsNativeTotalsFromMultipleRequests() {
         val collector = MetricsCollector(detailed = true)
         val request = InferenceStats(0.0, 0.0, 0.0, false, 4, 2, 10.0, 12.0, 1, 8.0, 14.0, 1.0, 3.0, 5.0,
-            doubleArrayOf(4.0, 8.0))
+            doubleArrayOf(4.0, 8.0), draftProposed = 3, draftAccepted = 1)
         collector.add(request)
         collector.add(request.copy(firstTokenMs = 25.0))
-        assertEquals(InferenceTotals(8, 4, 2, 20.0, 24.0, 16.0, 14.0, 2.0, 6.0, 10.0), collector.totals)
+        assertEquals(InferenceTotals(8, 4, 2, 20.0, 24.0, 16.0, 14.0, 2.0, 6.0, 10.0, 6, 2, 1), collector.totals)
+        val fields = syntheticMetrics().copy(timings = collector.totals).fields(detailed = true).toMap()
+        assertEquals("6", fields["Draft tokens proposed"])
+        assertEquals("2", fields["Draft tokens accepted"])
+        assertEquals("1", fields["n_seq"])
         assertEquals(4, collector.decodeSummary()?.count)
     }
 }

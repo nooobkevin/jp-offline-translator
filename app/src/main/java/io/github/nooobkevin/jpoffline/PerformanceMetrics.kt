@@ -8,10 +8,17 @@ internal const val DETAILED_METRICS_PREF = "performance_metrics_detailed"
 
 internal data class MetricsOptions(val enabled: Boolean = false, val detailed: Boolean = false)
 
+internal enum class WarmMode(val nativeCode: Int, val label: String) {
+    DEFAULT(0, "prefix-on draft-off"),
+    NO_PREFIX(1, "prefix-off draft-off"),
+    DRAFT(2, "prefix-on draft-on (experimental)"),
+}
+
 internal data class RunConfig(
     val backend: BackendPreference,
     val threads: Int = 4,
     val cpu: CpuTuning? = null,
+    val warmMode: WarmMode = WarmMode.DEFAULT,
 ) {
     val tuning get() = cpu ?: CpuTuning(batchThreads = threads, residentPool = false)
     val extraCpuBuffers get() = backend != BackendPreference.CPU || tuning.extraBuffers
@@ -21,7 +28,8 @@ internal data class RunConfig(
             "affinity=${if (cpu == null) "n/a" else if (bigCores) "big cores" else "system"} " +
             "flash=${if (flashAuto) "auto" else "off"} mmap=auto " +
             "pool=${if (cpu == null) "n/a" else if (residentPool) "resident" else "default"} kv=f16 " +
-            "extra_buffers=${if (backend != BackendPreference.CPU) "n/a" else if (extraBuffers) "on" else "off"}"
+            "extra_buffers=${if (backend != BackendPreference.CPU) "n/a" else if (extraBuffers) "on" else "off"} " +
+            "warm_mode=${warmMode.nativeCode}"
     }
 }
 
@@ -67,6 +75,9 @@ internal data class InferenceTotals(
     val samplingMs: Double = 0.0,
     val gpuPrefillWaitMs: Double = 0.0,
     val gpuDecodeWaitMs: Double = 0.0,
+    val draftProposed: Int = 0,
+    val draftAccepted: Int = 0,
+    val sequences: Int = 0,
 )
 
 internal class MetricsCollector(val detailed: Boolean) {
@@ -81,7 +92,8 @@ internal class MetricsCollector(val detailed: Boolean) {
                 reusedTokens + stats.reusedTokens, prefillMs + stats.prefillMs, decodeMs + stats.decodeMs,
                 contextMs + stats.contextMs, firstTokenMs ?: stats.firstTokenMs.takeIf { it >= 0 },
                 samplingMs + stats.samplingMs, gpuPrefillWaitMs + stats.gpuPrefillWaitMs,
-                gpuDecodeWaitMs + stats.gpuDecodeWaitMs)
+                gpuDecodeWaitMs + stats.gpuDecodeWaitMs, draftProposed + stats.draftProposed,
+                draftAccepted + stats.draftAccepted, 1)
         }
         if (detailed) stats.decodeSamples.forEach { samples.add(it) }
     }
@@ -229,6 +241,10 @@ internal data class RunMetrics(
         add("Prefill tokens" to timings.prefillTokens.toString())
         add("Decode tokens" to timings.decodeTokens.toString())
         add("Reused tokens" to timings.reusedTokens.toString())
+        add("Draft tokens proposed" to timings.draftProposed.toString())
+        add("Draft tokens accepted" to timings.draftAccepted.toString())
+        add("n_seq" to timings.sequences.toString())
+        add("Effective decode tok/s (wall)" to rate(timings.decodeTokens, wallMs))
         add("Prefill tok/s" to rate(timings.prefillTokens, timings.prefillMs))
         add("Decode tok/s" to rate(timings.decodeTokens, timings.decodeMs))
         add("First token ms (native)" to decimal(timings.firstTokenMs))
