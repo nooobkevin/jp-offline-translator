@@ -127,11 +127,11 @@ dependencies {
     "liteImplementation"("com.google.mlkit:translate:17.0.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.10.2")
     testImplementation("junit:junit:4.13.2")
+    "testLiteImplementation"("org.robolectric:robolectric:4.15.1")
     if (liteScreens.isPresent) {
         "liteImplementation"("androidx.compose.ui:ui-test-manifest")
         "testLiteImplementation"(platform("androidx.compose:compose-bom:2025.04.01"))
         "testLiteImplementation"("androidx.compose.ui:ui-test-junit4")
-        "testLiteImplementation"("org.robolectric:robolectric:4.15.1")
         "testLiteImplementation"("io.github.takahirom.roborazzi:roborazzi:1.43.1")
         "testLiteImplementation"("io.github.takahirom.roborazzi:roborazzi-compose:1.43.1")
     }

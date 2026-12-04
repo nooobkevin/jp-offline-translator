@@ -84,6 +84,16 @@ internal suspend fun StateFlow<LiteState>.awaitPhotoPacks(
     return if (settled.readyFor(target)) PhotoPacks.Ready else PhotoPacks.Unavailable
 }
 
+internal suspend fun StateFlow<LiteState>.resumePendingPhoto(
+    photo: LitePhoto,
+    translate: (LitePhoto) -> Unit,
+) {
+    fun LiteState.isPending() = this.photo === photo && target == photo.target
+    fun LiteState.canTranslate() = !busy && !packsBusy && readyFor(photo.target)
+    first { !it.isPending() || it.canTranslate() }
+    if (value.let { it.isPending() && it.canTranslate() }) translate(photo)
+}
+
 private object LiteRuntime {
     val backend = MlKitBackend()
     val engine = MlKitEngine(backend)
@@ -381,19 +391,29 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
         capture.ocrDone = recognizedAt
         capture.groupingMs = groupingMs
         capture.units = image.lines.size
-        mutable.update { it.copy(photo = LitePhoto(image, it.target)) }
+        val photo = LitePhoto(image, capture.target)
+        mutable.update { it.copy(photo = photo) }
         if (image.lines.isEmpty()) {
             mutable.update { it.copy(status = "No Japanese text found.") }
             return
         }
         when (state.awaitPhotoPacks(capture.target,
             onWaiting = { mutable.update { it.copy(status = "Checking offline language packs…") } },
-            refresh = ::refreshPacks,
+            refresh = ::checkPacks,
         )) {
             PhotoPacks.Ready -> translatePhoto(image, capture.target, LiteRuntime.engine, capture)
             PhotoPacks.Unavailable -> mutable.update { it.copy(status = "Download the offline language packs to translate.") }
-            PhotoPacks.TimedOut -> mutable.update {
-                it.copy(status = "Waiting for offline packs timed out. Check pack status or reopen the photo.")
+            PhotoPacks.TimedOut -> {
+                mutable.update {
+                    it.copy(status = "Still waiting for offline packs. This photo will translate when they’re ready.")
+                }
+                viewModelScope.launch {
+                    state.resumePendingPhoto(photo) { pending ->
+                        run("Translating offline…") {
+                            translatePhoto(pending.image, pending.target, LiteRuntime.engine, capture)
+                        }
+                    }
+                }
             }
         }
     }

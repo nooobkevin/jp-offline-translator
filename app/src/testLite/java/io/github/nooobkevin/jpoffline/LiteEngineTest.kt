@@ -116,6 +116,13 @@ class LiteEngineTest {
         assertEquals(translateBlocks(blocks, 1) { "translated:$it" }, parallel)
     }
 
+    @Test fun workersPreserveNullableResults() = runBlocking {
+        val blocks = listOf("架空一", "", "架空二")
+        val serial = translateBlocks(blocks, 1) { it.ifEmpty { null } }
+        assertEquals(listOf("架空一", null, "架空二"), serial)
+        assertEquals(serial, translateBlocks(blocks, 4) { it.ifEmpty { null } })
+    }
+
     @Test fun benchmarkAndProbeTsvOnlyHaveNumericData() {
         val rows = listOf(
             LiteBenchmarkRow(1, 1, true, LiteTrial.Capture, 3, 10, 25, 37, true,

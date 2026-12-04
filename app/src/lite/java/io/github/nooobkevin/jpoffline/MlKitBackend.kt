@@ -56,6 +56,8 @@ internal class MlKitBackend(private val workers: Int = 4) : LiteBackend, AutoClo
     }
 }
 
+private class BlockResult<Output>(val value: Output)
+
 internal suspend fun <Input, Output> translateBlocks(
     items: List<Input>,
     workers: Int,
@@ -64,13 +66,13 @@ internal suspend fun <Input, Output> translateBlocks(
     require(workers > 0)
     if (workers == 1) return@coroutineScope items.map { translate(it) }
     val next = AtomicInteger()
-    val results = arrayOfNulls<IndexedValue<Output>>(items.size)
+    val results = arrayOfNulls<BlockResult<Output>>(items.size)
     List(minOf(workers, items.size)) {
         async {
             while (true) {
                 val index = next.getAndIncrement()
                 if (index >= items.size) break
-                results[index] = IndexedValue(index, translate(items[index]))
+                results[index] = BlockResult(translate(items[index]))
             }
         }
     }.awaitAll()
