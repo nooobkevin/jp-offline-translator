@@ -117,7 +117,8 @@ class RepackCache {
 #endif
         for (const char *name : {"GGML_KLEIDIAI_SME", "GGML_TOTAL_THREADS", "GGML_KLEIDIAI_CHUNK_MULTIPLIER"}) {
             const auto value = std::getenv(name);
-            key = combine(key, value ? value : "");
+            key = combine(key, name);
+            if (value) key = combine(key, value);
         }
         return key;
     }
@@ -277,6 +278,11 @@ public:
             published = true;
         }
         if (published) {
+            if (!unavailable) {
+                for (size_t slot = index; slot < max_entries; ++slot) {
+                    unlink((directory + "/weights-" + std::to_string(slot)).c_str());
+                }
+            }
             const int dir_fd = open(directory.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY);
             if (dir_fd >= 0) {
                 fsync(dir_fd);

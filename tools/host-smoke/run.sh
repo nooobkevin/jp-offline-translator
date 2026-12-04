@@ -16,5 +16,18 @@ kotlinc \
     "$smoke_dir/HostSmoke.kt" -include-runtime -d "$work_dir/host-smoke.jar"
 build_dir="${HOST_SMOKE_BUILD_DIR:-$work_dir/native}"
 cmake -S "$smoke_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release
-cmake --build "$build_dir" --target host-smoke
+cmake --build "$build_dir" --target host-smoke host-load-probe host-cache-policy
 java -Dfile.encoding=UTF-8 -jar "$work_dir/host-smoke.jar" "$build_dir/host-smoke" "$GGUF_PATH"
+
+mkdir "$work_dir/packed" "$work_dir/policy"
+"$build_dir/host-cache-policy" "$work_dir/policy"
+for expected in miss hit; do
+    JP_PROBE_TOKEN_TRACE="$work_dir/$expected.ids" \
+        "$build_dir/host-load-probe" "$GGUF_PATH" mmap repack short "$work_dir/packed" |
+        tee "$work_dir/$expected.tsv"
+    awk -F '\t' -v expected="$expected" '$1 == "load" && $10 == expected { found = 1 } END { exit !found }' \
+        "$work_dir/$expected.tsv" || { echo "FAIL: expected packed-weight cache $expected" >&2; exit 1; }
+    test -s "$work_dir/$expected.ids"
+done
+cmp "$work_dir/miss.ids" "$work_dir/hit.ids"
+echo "PASS: freshly repacked and cache-hit weights produce identical greedy token IDs"
