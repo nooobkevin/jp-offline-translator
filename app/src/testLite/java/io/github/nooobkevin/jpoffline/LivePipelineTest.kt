@@ -27,6 +27,17 @@ class LivePipelineTest {
         assertTrue(throttle.offer(7_001, 550, LiveHeat.Normal, false))
     }
 
+    @Test fun saverExtendsTheIntervalWithoutOverridingCriticalThermalPause() {
+        val throttle = LiveThrottle()
+        assertTrue(throttle.offer(0, 450, LiveHeat.Normal, false, powerSave = true))
+        throttle.finish(50)
+        assertFalse(throttle.offer(2_499, 450, LiveHeat.Hot, false, powerSave = true))
+        assertFalse(throttle.offer(2_500, 450, LiveHeat.Critical, false, powerSave = true))
+        assertTrue(throttle.offer(2_501, 450, LiveHeat.Hot, false, powerSave = true))
+        throttle.finish(2_550)
+        assertTrue(throttle.offer(2_951, 450, LiveHeat.Normal, false, powerSave = false))
+    }
+
     @Test fun sceneUsesTwoSightingsAndRetainsOverlayForOneMiss() {
         val tracker = LiveTracker()
         val first = LiveParagraph("架空の公園", box)

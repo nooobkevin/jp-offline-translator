@@ -11,16 +11,39 @@ private data class ParagraphRow(val index: Int, val line: OcrLine, val box: Imag
 }
 
 private val terminal = setOf('。', '！', '？', '!', '?', '」', '』')
-private val listPrefix = Regex("""^(?:[・●○◆■※]|[0-9０-９]{1,3}[.)．）]\s)""")
-private val standaloneValue = Regex("""^[￥¥$€£＋+]?[0-9０-９][0-9０-９.,，．:/：／\-－ー ]*(?:円|時|分|秒|税込|kg|g|ml|mL|km|cm|m|%)?$""")
+private val listPrefix = Regex("""^(?:[・●○◆■※•◦]|[-–—][\s　]|[0-9０-９]{1,3}[.)．）][\s　])""")
+private const val ValueUnit = """(?:円|時|分|秒|個|本|枚|人|点|[％%]|kg|mg|g|m[Ll]|[Ll]|km|cm|mm|m)"""
+private val valueEnd = Regex("""[0-9０-９]\s*(?:$ValueUnit)?(?:\s*(?:[（(]税込[）)]|税込))?$""")
+private val standaloneValue = Regex("""^[￥¥$€£＋+]?[0-9０-９][0-9０-９.,，．:/：／\-－ー ]*(?:$ValueUnit|税込)?$""")
+private val unitStart = Regex("""^$ValueUnit(?![A-Za-z])""")
+private val proseTail = Regex("""(?:は|が|を|に|で|の|へ|と|も|て|まで|から|ます|です)$""")
+private val taxContinuation = Regex("""(?i)^(?:tax(?:es)? (?:not )?(?:included|excluded)|(?:including|excluding) tax)\b""")
 
 private fun Char.isJapanese() = this in '\u3040'..'\u30ff' || this in '\u3400'..'\u9fff'
 private fun Char.isLatinLetter() = this in 'A'..'Z' || this in 'a'..'z' ||
     this in 'Ａ'..'Ｚ' || this in 'ａ'..'ｚ'
 
+private fun numericWrap(before: String, after: String): Boolean {
+    val end = before.last()
+    return if (after.first().isDigit()) {
+        end in "￥¥$€£" || (end in ",，.．:：/／-－" && before.getOrNull(before.lastIndex - 1)?.isDigit() == true)
+    } else end.isDigit() && unitStart.containsMatchIn(after)
+}
+
+private fun shortLabel(text: String): Boolean {
+    val label = text.trimEnd(':', '：')
+    return label.isNotEmpty() && label.length <= 10 && label.all(Char::isJapanese) &&
+        label.none { it in "、。？！「」『』" } && !proseTail.containsMatchIn(label)
+}
+
 private fun joinRows(before: String, after: String): String {
-    val space = after.first().isLatinLetter() && (before.last().isLatinLetter() ||
-        (before.last() in ".,;:" && before.getOrNull(before.lastIndex - 1)?.isLatinLetter() == true))
+    val end = before.last()
+    val start = after.first()
+    val space = !numericWrap(before, after) && (
+        (start.isLatinLetter() && (end.isLatinLetter() || end.isDigit() ||
+            (end in ".,;:" && before.getOrNull(before.lastIndex - 1)?.isLatinLetter() == true))) ||
+            (end.isLatinLetter() && start.isDigit())
+        )
     return before + (if (space) " " else "") + after
 }
 
@@ -38,18 +61,23 @@ private fun appendable(first: ParagraphRow, last: ParagraphRow, next: ParagraphR
     if (current.size.height !in (anchor.size.height * .75f)..(anchor.size.height * 1.33f)) return false
     val gap = current.top - previous.bottom
     val across = current.left - previous.right
-    if (last.vertical && abs(current.top - previous.top) <= font * .28f && across in (-font * .12f)..(font * .65f)) {
-        return last.line.text.last() !in terminal
-    }
-    if (last.line.text.last() in terminal || listPrefix.containsMatchIn(next.line.text)) return false
-    if (last.line.text.last() !in ",，.．:：/-－" &&
-        standaloneValue.matches(last.line.text) && standaloneValue.matches(next.line.text)) return false
-    return abs(current.left - anchor.left) <= anchor.size.height * .65f &&
+    val columnFragment = last.vertical && abs(current.top - previous.top) <= font * .28f &&
+        across in (-font * .12f)..(font * .65f)
+    val aligned = abs(current.left - anchor.left) <= anchor.size.height * .65f &&
         previous.right - current.left >= minOf(font, current.size.width * .7f) &&
         gap in (-font * .20f)..(font * .85f)
+    if (!columnFragment && !aligned) return false
+    val before = last.line.text
+    val after = next.line.text
+    if (before.last() in terminal || listPrefix.containsMatchIn(after)) return false
+    if (numericWrap(before, after)) return true
+    if (listPrefix.containsMatchIn(before)) return false
+    if (valueEnd.containsMatchIn(before) &&
+        !(before.first().isLatinLetter() && taxContinuation.containsMatchIn(after))) return false
+    return columnFragment || !shortLabel(before) || !shortLabel(after)
 }
 
-private fun logicalOrder(rows: List<ParagraphRow>): List<ParagraphRow> {
+private fun logicalBands(rows: List<ParagraphRow>): List<List<ParagraphRow>> {
     val byTop = rows.sortedWith(compareBy({ it.logical?.top ?: Float.MAX_VALUE }, { it.index }))
     val bands = mutableListOf<MutableList<ParagraphRow>>()
     for (row in byTop) {
@@ -59,7 +87,19 @@ private fun logicalOrder(rows: List<ParagraphRow>): List<ParagraphRow> {
             bands.last().add(row)
         } else bands.add(mutableListOf(row))
     }
-    return bands.flatMap { band -> band.sortedWith(compareBy({ it.logical?.left ?: Float.MAX_VALUE }, { it.index })) }
+    return bands.map { band -> band.sortedWith(compareBy({ it.logical?.left ?: Float.MAX_VALUE }, { it.index })) }
+}
+
+private fun priceColumnRows(bands: List<List<ParagraphRow>>): Set<Int> = buildSet {
+    for (band in bands) for ((item, value) in band.zipWithNext()) {
+        val itemBox = item.box ?: continue
+        val valueBox = value.box ?: continue
+        if (itemBox.right <= valueBox.left && !standaloneValue.matches(item.line.text) &&
+            standaloneValue.matches(value.line.text)) {
+            add(item.index)
+            add(value.index)
+        }
+    }
 }
 
 internal fun groupParagraphs(lines: List<OcrLine>): List<OcrParagraph> {
@@ -70,11 +110,12 @@ internal fun groupParagraphs(lines: List<OcrLine>): List<OcrParagraph> {
         val vertical = box != null && box.size.height >= box.size.width * 1.55f && text.count(Char::isJapanese) >= 2
         ParagraphRow(index, line.copy(text = text), box, vertical)
     }
-    fun group(ordered: List<ParagraphRow>): List<OcrParagraph> {
+    fun group(ordered: List<ParagraphRow>, keepSeparate: Set<Int> = emptySet()): List<OcrParagraph> {
         val groups = mutableListOf<MutableList<ParagraphRow>>()
         for (row in ordered) {
             val prior = groups.lastOrNull {
-                it.size < 8 && appendable(it.first(), it.last(), row) &&
+                it.size < 8 && row.index !in keepSeparate && it.last().index !in keepSeparate &&
+                    appendable(it.first(), it.last(), row) &&
                     it.sumOf { member -> member.line.text.length } + row.line.text.length <= 640
             }
             if (prior != null) {
@@ -83,6 +124,7 @@ internal fun groupParagraphs(lines: List<OcrLine>): List<OcrParagraph> {
         }
         return groups.map { members ->
             val first = members.first()
+            if (members.size == 1) return@map OcrParagraph(first.line, listOf(first.index), first.vertical)
             val text = members.map { it.line.text }.reduce(::joinRows)
             val box = members.mapNotNull(ParagraphRow::box).reduceOrNull(ImageRect::union)
             val line = if (box == null) first.line.copy(text = text) else first.line.copy(
@@ -92,8 +134,9 @@ internal fun groupParagraphs(lines: List<OcrLine>): List<OcrParagraph> {
             OcrParagraph(line, members.map(ParagraphRow::index), first.vertical)
         }
     }
-    val horizontal = group(logicalOrder(rows.filterNot(ParagraphRow::vertical)))
-    val vertical = group(logicalOrder(rows.filter(ParagraphRow::vertical)))
+    val horizontalBands = logicalBands(rows.filterNot(ParagraphRow::vertical))
+    val horizontal = group(horizontalBands.flatten(), priceColumnRows(horizontalBands))
+    val vertical = group(logicalBands(rows.filter(ParagraphRow::vertical)).flatten())
     var nextVertical = 0
     return buildList {
         for (paragraph in horizontal) {

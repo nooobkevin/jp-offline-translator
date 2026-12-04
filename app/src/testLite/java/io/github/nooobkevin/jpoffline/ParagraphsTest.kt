@@ -71,4 +71,87 @@ class ParagraphsTest {
             row("120円", 8, 8, 100), row("300円", 8, 32, 100), row("内線：g", 8, 56, 90, block = 1),
         )).map { it.line.text })
     }
+
+    @Test fun alignedReceiptRowsWithTrailingPricesOrQuantitiesStaySeparate() {
+        assertSeparateRows(listOf(
+            row("おにぎり 鮭 ¥150", 10, 10, 164),
+            row("緑茶 500ml ¥120", 10, 34, 157),
+            row("たまごサンド ¥320", 10, 58, 173),
+            row("調理用の水 500mL", 10, 82, 162),
+            row("本日のおすすめの持ち帰りセット", 10, 106, 250),
+        ))
+        assertSeparateRows(listOf(row("Lunch ¥150", 10, 10, 164), row("coffee with milk", 10, 34, 157)))
+    }
+
+    @Test fun sameBlockShortMenuItemsLabelsAndBulletsStaySeparate() {
+        val menus = listOf(
+            "コーヒー" to "紅茶",
+            "営業時間" to "定休日",
+            "営業時間:" to "定休日",
+            "・コーヒー" to "・紅茶",
+            "1. 本日の特製コーヒー" to "2. 季節のおすすめ紅茶",
+        )
+        for ((first, second) in menus) {
+            assertSeparateRows(listOf(row(first, 10, 10, 100), row(second, 10, 35, 85)))
+        }
+    }
+
+    @Test fun twoColumnListKeepsRowOrderAndEachOriginalQuad() {
+        val secondPrice = row("¥420", 200, 46, 50)
+        val firstItem = row("季節のブレンドコーヒー", 10, 10, 168)
+        val secondItem = row("香り豊かなアールグレイ", 10, 44, 170)
+        val firstPrice = row("¥450", 200, 12, 50).copy(region = ImageQuad(
+            ImagePoint(202f, 12f), ImagePoint(251f, 14f), ImagePoint(249f, 32f), ImagePoint(200f, 30f),
+        ))
+        assertSeparateRows(listOf(secondPrice, secondItem, firstPrice, firstItem), listOf(3, 2, 1, 0))
+    }
+
+    @Test fun splitValuesJoinButCompleteStackedValuesDoNot() {
+        val cases = listOf(
+            Triple("合計 ¥1,", "280（税込）", "合計 ¥1,280（税込）"),
+            Triple("重さは3.", "5kgです", "重さは3.5kgです"),
+            Triple("開始は10:", "30からです", "開始は10:30からです"),
+            Triple("本日全品50", "%オフです", "本日全品50%オフです"),
+            Triple("価格は１，", "２８０円です", "価格は１，２８０円です"),
+        )
+        for ((first, second, expected) in cases) {
+            val result = groupParagraphs(listOf(row(first, 10, 10, 140), row(second, 10, 35, 110))).single()
+            assertEquals(expected, result.line.text)
+            assertEquals(listOf(0, 1), result.rows)
+        }
+        assertSeparateRows(listOf(
+            row("¥1,280", 10, 10, 100), row("¥980", 10, 35, 85),
+            row("10:30", 10, 60, 85), row("11:45", 10, 85, 85),
+        ))
+    }
+
+    @Test fun latinNumericWordBoundariesGetSpaces() {
+        val cases = listOf(
+            Triple("Open daily", "10:00-18:00", "Open daily 10:00-18:00"),
+            Triple("Total ¥1,280", "tax included", "Total ¥1,280 tax included"),
+        )
+        for ((first, second, expected) in cases) {
+            assertEquals(expected,
+                groupParagraphs(listOf(row(first, 10, 10, 140), row(second, 10, 35, 110))).single().line.text)
+        }
+    }
+
+    @Test fun blankAndUnboxedRowsDoNotShiftOriginalIndices() {
+        val rows = listOf(
+            row("本日は", 8, 8, 120), row("   ", 8, 20, 50), row("休業します。", 8, 32, 110),
+            OcrLine("案内", 0, 0, 0, null, 0), row("別の枠", 300, 300, 60, block = 5),
+        )
+        val result = groupParagraphs(rows)
+        assertEquals(listOf(listOf(0, 2), listOf(4), listOf(3)), result.map(OcrParagraph::rows))
+        assertEquals(ImageRect(8f, 8f, 128f, 52f), result.first().line.region?.bounds)
+        assertEquals(rows[4].region, result[1].line.region)
+        assertEquals(null, result.last().line.region)
+    }
+
+    private fun assertSeparateRows(rows: List<OcrLine>, order: List<Int> = rows.indices.toList()) {
+        val result = groupParagraphs(rows)
+        assertEquals(order.map { listOf(it) }, result.map(OcrParagraph::rows))
+        assertEquals(order.map { rows[it].text }, result.map { it.line.text })
+        assertEquals(order.map { rows[it].region }, result.map { it.line.region })
+    }
 }

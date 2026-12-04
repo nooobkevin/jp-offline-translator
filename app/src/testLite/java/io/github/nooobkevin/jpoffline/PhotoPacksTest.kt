@@ -2,7 +2,6 @@ package io.github.nooobkevin.jpoffline
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -41,13 +40,6 @@ class PhotoPacksTest {
         val result = state.awaitPhotoPacks(LiteTarget.Chinese, onWaiting = {}, refresh = {}, timeoutMs = 50)
         assertEquals(PhotoPacks.TimedOut, result)
         assertTrue(state.value.packsBusy)
-    }
-
-    @Test fun timeoutAlsoBoundsTheRefreshItself() = runBlocking {
-        val state = MutableStateFlow(LiteState())
-        val result = state.awaitPhotoPacks(LiteTarget.Chinese, onWaiting = {},
-            refresh = { awaitCancellation() }, timeoutMs = 50)
-        assertEquals(PhotoPacks.TimedOut, result)
     }
 
     @Test fun knownMissingPackDoesNotStartAnotherCheck() = runBlocking {

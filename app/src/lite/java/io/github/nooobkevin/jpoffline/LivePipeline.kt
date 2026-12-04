@@ -13,9 +13,22 @@ internal class LiveThrottle {
     private var workMs = 0L
     private var windowMs = 0L
 
-    fun offer(at: Long, intervalMs: Long, heat: LiveHeat, still: Boolean, allowed: Boolean = true): Boolean {
+    fun offer(
+        at: Long,
+        intervalMs: Long,
+        heat: LiveHeat,
+        still: Boolean,
+        allowed: Boolean = true,
+        powerSave: Boolean = false,
+    ): Boolean {
         if (windowStart == null) windowStart = at
-        val interval = maxOf(intervalMs, if (still) 1_200 else 0, if (heat == LiveHeat.Hot) 2_000 else 0)
+        val backoff = when {
+            powerSave -> 2_500L
+            heat == LiveHeat.Hot -> 2_000L
+            still -> 1_200L
+            else -> 0L
+        }
+        val interval = maxOf(intervalMs, backoff)
         if (!allowed || runningAt != null || heat == LiveHeat.Critical ||
             lastStart?.let { at - it < interval } == true) {
             skipped++

@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -29,17 +30,31 @@ class LiteModelTest {
         assertEquals(3_000L, LiteModel(app).recordOpen(3_000L))
     }
 
+    @Test fun livePreferenceRestoresInANewModel() {
+        val app: Application = RuntimeEnvironment.getApplication()
+        val first = LiteModel(app)
+        assertEquals(false, first.state.value.liveEnabled)
+        first.toggleLive()
+        val reopened = LiteModel(app)
+        assertTrue(reopened.state.value.liveEnabled)
+        reopened.toggleLive()
+        assertEquals(false, LiteModel(app).state.value.liveEnabled)
+    }
+
     @Test fun afterForegroundTimeoutLateReadyPacksTranslatePendingPhotoOnce() = runBlocking {
         val photo = pendingPhoto()
         val state = MutableStateFlow(LiteState(photo = photo, busy = true))
         val allowReady = CompletableDeferred<Unit>()
         val calls = mutableListOf<LitePhoto>()
-        val refresh = launch(start = CoroutineStart.UNDISPATCHED) {
-            state.value = state.value.copy(packsBusy = true)
-            allowReady.await()
-            state.value = state.value.copy(packs = ready, packsBusy = false)
-        }
-        assertEquals(PhotoPacks.TimedOut, state.awaitPhotoPacks(photo.target, {}, {}, timeoutMs = 30))
+        lateinit var refresh: Job
+        val packs = state.awaitPhotoPacks(photo.target, {}, refresh = {
+            refresh = launch(start = CoroutineStart.UNDISPATCHED) {
+                state.value = state.value.copy(packsBusy = true)
+                allowReady.await()
+                state.value = state.value.copy(packs = ready, packsBusy = false)
+            }
+        }, timeoutMs = 30)
+        assertEquals(PhotoPacks.TimedOut, packs)
         val pending = launch(start = CoroutineStart.UNDISPATCHED) { state.resumePendingPhoto(photo, calls::add) }
         assertTrue(calls.isEmpty())
         allowReady.complete(Unit)

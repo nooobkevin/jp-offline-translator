@@ -1,17 +1,20 @@
 package io.github.nooobkevin.jpoffline
 
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Matrix
 import android.graphics.Paint
 import android.net.Uri
 import android.os.Process
 import android.os.PowerManager
 import android.os.SystemClock
+import androidx.annotation.OptIn
+import androidx.camera.core.ExperimentalGetImage
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import kotlinx.coroutines.CancellationException
@@ -27,12 +30,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.roundToInt
 
 private const val LiteImageEdge = 1600
 private const val PhotoPackWaitMs = 5_000L
+private const val LiveEnabledKey = "live_enabled"
 
 internal enum class LiteSource(val label: String) { Detect("✦ Detect language"), Japanese("Japanese") }
 
@@ -70,16 +75,14 @@ internal enum class PhotoPacks { Ready, Unavailable, TimedOut }
 internal suspend fun StateFlow<LiteState>.awaitPhotoPacks(
     target: LiteTarget,
     onWaiting: () -> Unit,
-    refresh: suspend () -> Unit,
+    refresh: () -> Unit,
     timeoutMs: Long = PhotoPackWaitMs,
 ): PhotoPacks {
     val initial = value
     val settled = if (target.packs.any { initial.packs[it]?.stage == PackStage.Checking }) {
         onWaiting()
-        withTimeoutOrNull(timeoutMs) {
-            refresh()
-            first { !it.packsBusy }
-        } ?: return PhotoPacks.TimedOut
+        refresh()
+        withTimeoutOrNull(timeoutMs) { first { !it.packsBusy } } ?: return PhotoPacks.TimedOut
     } else initial
     return if (settled.readyFor(target)) PhotoPacks.Ready else PhotoPacks.Unavailable
 }
@@ -101,7 +104,8 @@ private object LiteRuntime {
 }
 
 internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
-    private val mutable = MutableStateFlow(LiteState())
+    private val preferences = app.getSharedPreferences("lite_settings", Context.MODE_PRIVATE)
+    private val mutable = MutableStateFlow(LiteState(liveEnabled = preferences.getBoolean(LiveEnabledKey, false)))
     val state = mutable.asStateFlow()
     private var operation: Job? = null
     private var generation = 0L
@@ -122,8 +126,9 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
     private var liveJob: Job? = null
     private var liveGeneration = 0L
     private var liveReport = LiveReport(LiveCounts(0, 0, 0, 0))
-    private var lastThermalCheck: Long? = null
+    private var lastPowerCheck: Long? = null
     private var thermalStatus = PowerManager.THERMAL_STATUS_NONE
+    private var powerSave = false
 
     private data class Capture(
         val started: Long,
@@ -194,7 +199,9 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
 
     fun toggleLive() {
         pauseLive()
-        mutable.update { it.copy(liveEnabled = !it.liveEnabled) }
+        val enabled = !mutable.value.liveEnabled
+        preferences.edit().putBoolean(LiveEnabledKey, enabled).apply()
+        mutable.update { it.copy(liveEnabled = enabled) }
     }
 
     fun cycleLiveInterval() {
@@ -216,12 +223,14 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
 
     fun liveMetrics() = liveReport.copy(counts = liveThrottle.counts(now()), thermal = thermalStatus)
 
+    @OptIn(ExperimentalGetImage::class)
     fun analyzeLive(frame: CameraAnalysisFrame) {
         val started = now()
         val current = mutable.value
-        if (lastThermalCheck?.let { started - it < 1_000 } != true) {
-            lastThermalCheck = started
+        if (lastPowerCheck?.let { started - it < 1_000 } != true) {
+            lastPowerCheck = started
             thermalStatus = power?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
+            powerSave = power?.isPowerSaveMode == true
         }
         val heat = when {
             thermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL -> LiveHeat.Critical
@@ -229,7 +238,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
             else -> LiveHeat.Normal
         }
         val allowed = current.liveEnabled && current.ready && !current.busy && current.photo == null
-        if (!liveThrottle.offer(started, current.liveIntervalMs, heat, liveTracker.still, allowed)) {
+        if (!liveThrottle.offer(started, current.liveIntervalMs, heat, liveTracker.still, allowed, powerSave)) {
             frame.image.close()
             if (heat == LiveHeat.Critical && current.liveLayer != null) {
                 liveTracker.reset()
@@ -242,20 +251,19 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
         val buffer = ImageSize(frame.image.width.toFloat(), frame.image.height.toFloat())
         liveJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                val bitmap = try {
-                    withContext(Dispatchers.Default) {
-                        val raw = frame.image.toBitmap()
-                        if (rotation == 0) raw else Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height,
-                            Matrix().apply { setRotate(rotation.toFloat()) }, false).also { if (it !== raw) raw.recycle() }
-                    }
+                val recognized = try {
+                    val media = frame.image.image ?: return@launch
+                    val input = InputImage.fromMediaImage(media, rotation)
+                    withContext(NonCancellable) { LiteRuntime.recognizer.process(input).await() }
                 } finally {
                     frame.image.close()
                 }
-                val ocrStarted = now()
-                val (image, recognizedAt, groupingMs) = ocr(bitmap)
-                val imageSize = bitmap.imageSize
+                val recognizedAt = now()
+                val paragraphs = withContext(Dispatchers.Default) { groupParagraphs(recognized.toOcrLines(false)) }
+                val groupingMs = now() - recognizedAt
+                val imageSize = if (rotation % 180 == 0) buffer else ImageSize(buffer.height, buffer.width)
                 val imageBounds = ImageRect(0f, 0f, imageSize.width, imageSize.height)
-                val tracked = liveTracker.observe(image.lines.take(32).mapNotNull { paragraph ->
+                val tracked = liveTracker.observe(paragraphs.take(32).mapNotNull { (paragraph) ->
                     val box = paragraph.region?.bounds?.intersect(imageBounds) ?: return@mapNotNull null
                     LiveParagraph(paragraph.text, ImageRect(box.left / imageSize.width, box.top / imageSize.height,
                         box.right / imageSize.width, box.bottom / imageSize.height))
@@ -278,7 +286,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
                 }
                 if (epoch == liveGeneration && thermalStatus < PowerManager.THERMAL_STATUS_CRITICAL) {
                     mutable.update { it.copy(liveLayer = LiveLayer(frame.viewport, overlays)) }
-                    liveReport = LiveReport(liveThrottle.counts(now()), recognizedAt - ocrStarted,
+                    liveReport = LiveReport(liveThrottle.counts(now()), recognizedAt - started,
                         groupingMs, mtMs, now() - started, misses, thermalStatus)
                 }
             } catch (error: CancellationException) {
