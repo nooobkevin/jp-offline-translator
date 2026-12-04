@@ -81,11 +81,35 @@ class PerformanceMetricsTest {
             doubleArrayOf(4.0, 8.0), draftProposed = 3, draftAccepted = 1)
         collector.add(request)
         collector.add(request.copy(firstTokenMs = 25.0))
-        assertEquals(InferenceTotals(8, 4, 2, 20.0, 24.0, 16.0, 14.0, 2.0, 6.0, 10.0, 6, 2, 1), collector.totals)
+        assertEquals(InferenceTotals(8, 4, 2, 20.0, 24.0, 16.0, 14.0, 2.0, 6.0, 10.0, 6, 2, 1,
+            listOf(2, 2), listOf(5, 5)),
+            collector.totals)
         val fields = syntheticMetrics().copy(timings = collector.totals).fields(detailed = true).toMap()
         assertEquals("6", fields["Draft tokens proposed"])
         assertEquals("2", fields["Draft tokens accepted"])
         assertEquals("1", fields["n_seq"])
         assertEquals(4, collector.decodeSummary()?.count)
+    }
+
+    @Test fun lineBatchMetricsCountCopiedPrefixAndDoNotConfuseBatchWidthWithTotalLines() {
+        val collector = MetricsCollector(detailed = true)
+        collector.startNs = 1_000_000
+        collector.markFirstTokenOffset(13_000_000)
+        val batch = InferenceStats(0.0, 0.0, 0.0, false, 24, 4, 10.0, 12.0, 0, 0.0, 5.0, 1.0, 0.0, 0.0,
+            doubleArrayOf(4.0, 8.0), sequenceTokens = listOf(2, 0, 2), sequencePromptTokens = listOf(12, 12, 12),
+            copiedPrefixTokens = 12, preparedPrefixMs = 3.0)
+        collector.add(batch)
+        collector.add(batch.copy(prefillTokens = 7, decodeTokens = 1, sequenceTokens = listOf(1), copiedPrefixTokens = 0,
+            sequencePromptTokens = listOf(7), preparedPrefixMs = 0.0))
+        val fields = syntheticMetrics().copy(timings = collector.totals, ocrMs = 11.0).fields(detailed = true).toMap()
+        assertEquals("3", fields["n_seq"])
+        assertEquals("43", fields["Prompt tokens"])
+        assertEquals("12", fields["Copied prefix tokens"])
+        assertEquals("2,0,2,1", fields["Generated tokens per sequence"])
+        assertEquals("12,12,12,7", fields["Prompt tokens per sequence"])
+        assertEquals("3.00", fields["Prepared prefix eval ms"])
+        assertEquals("11.00", fields["OCR wall ms"])
+        assertEquals("5.00", fields["First token ms (native)"])
+        assertEquals("17.00", fields["First token ms (OCR-inclusive run)"])
     }
 }

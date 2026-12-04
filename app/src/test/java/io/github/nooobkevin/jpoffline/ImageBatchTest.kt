@@ -7,6 +7,32 @@ import org.junit.Test
 
 class ImageBatchTest {
     @Test
+    fun independentRowsShareInstructionsButPreserveOrderAndRejectChangedDigits() {
+        val sources = listOf("お支払いは現金のみ", "営業時間 9:00〜20:00", "100円")
+        val plan = imageBatchPlan(sources.mapIndexed { index, text -> line(text, index) }, null)
+        val outputs = mutableMapOf<Int, String>()
+        val result = runImageBatches(plan, Language.SimplifiedChinese, {}, { _, _ ->
+            error("Unexpected whole-page inference")
+        }, independent = { prompts, publish ->
+            assertEquals(2, prompts.size)
+            assertTrue(prompts.all { it.prefix == imageLinePrefix(Language.SimplifiedChinese) })
+            assertEquals(sources.take(2), prompts.map { it.body })
+            publish(1, "营业时间 8:00〜20:00", false)
+            publish(0, "仅限现金支付", false)
+        }) { index, text -> outputs[index] = text }
+        assertEquals(1, result.keptOriginal)
+        assertEquals(mapOf(0 to "仅限现金支付", 1 to sources[1], 2 to sources[2]), outputs)
+    }
+
+    @Test
+    fun independentPlannerBoundsWidthAndLongPromptCapacity() {
+        val short = List(19) { ImagePrompt("prefix", "line", 16) }
+        assertEquals(listOf(8, 8, 3), imageLineGroups(short) { it }.map { it.size })
+        val long = List(8) { ImagePrompt("prefix", "駅".repeat(252), 512) }
+        assertEquals(listOf(3, 3, 2), imageLineGroups(long) { it }.map { it.size })
+    }
+
+    @Test
     fun keepsNumericPricesDatesIdsAndSymbolsWithoutSkippingWords() {
         val keep = listOf("１２：３０", "￥1,100", " −￥300 ", "2026年12月3日 16:51", "AB-381", "#ab-381",
             "2026-12-03T16:51", "100円", "USD 12.50", "¥€+$=-", "%", "Gate A", "12:00–14:30")

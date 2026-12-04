@@ -25,6 +25,13 @@ class Inference {
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model{nullptr, llama_model_free};
     Pool pool{nullptr, ggml_threadpool_free};
     Context context{nullptr, llama_free};
+    Context line_context{nullptr, llama_free};
+    std::string prepared_prefix;
+    size_t prepared_tokens = 0;
+    double prepared_ms = 0;
+    int line_ubatch = 0;
+    int line_flash = -1;
+    bool line_flash_auto = false;
     std::string pool_affinity;
     std::string cpu_report;
     int pool_threads = 0;
@@ -100,6 +107,72 @@ class Inference {
 
     double context_ms = 0;
 
+    static constexpr int max_line_sequences = 8;
+
+    double setup_lines(int threads, CpuTuning tuning, int batch_threads, const CpuAffinity &affinity) {
+        check_cancelled();
+        if (!model || gpu) throw std::runtime_error("Parallel lines require a loaded CPU model.");
+        const auto start = Clock::now();
+        const auto ubatch = std::clamp(tuning.microbatch, 128, 512);
+        const bool rebuild = !line_context || line_ubatch != ubatch || line_flash_auto != tuning.flash_auto;
+        if (rebuild) {
+            prepared_tokens = 0;
+            line_context.reset();
+            auto params = llama_context_default_params();
+            params.n_ctx = max_context_size;
+            params.n_batch = max_context_size;
+            params.n_ubatch = ubatch;
+            params.n_seq_max = max_line_sequences;
+            params.kv_unified = true;
+            params.n_threads = threads;
+            params.n_threads_batch = batch_threads;
+            params.flash_attn_type = tuning.flash_auto ? LLAMA_FLASH_ATTN_TYPE_AUTO : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+            params.abort_callback = [](void *instance) { return static_cast<Inference *>(instance)->cancelled.load(); };
+            params.abort_callback_data = this;
+            flash_attention_observed = -1;
+            line_context.reset(llama_init_from_model(model.get(), params));
+            if (!line_context) throw std::runtime_error("Could not allocate the parallel translation context.");
+            line_ubatch = ubatch;
+            line_flash_auto = tuning.flash_auto;
+            line_flash = tuning.flash_auto ? flash_attention_observed : 0;
+        }
+        llama_set_n_threads(line_context.get(), threads, batch_threads);
+        cpu_report = "decode_threads=" + std::to_string(threads) +
+            " prefill_threads=" + std::to_string(batch_threads) +
+            " ubatch=" + std::to_string(llama_n_ubatch(line_context.get())) +
+            " pool=default affinity=" + (affinity.applied.empty() ? "system" : affinity.applied) +
+            " flash=" + (line_flash < 0 ? "unreported" : line_flash ? "on" : "off") +
+            " mmap=requested kv=f16 n_ctx=" + std::to_string(llama_n_ctx(line_context.get()));
+        return rebuild ? elapsed(start) : 0;
+    }
+
+    using Batch = std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)>;
+
+    static int add_line_token(llama_batch_ext *batch, int sequence, llama_pos position, llama_token token, bool logits) {
+        const auto index = llama_batch_ext_add_token(batch, sequence, token);
+        if (index < 0 || !llama_batch_ext_set_pos(batch, index, &position) ||
+            !llama_batch_ext_set_output_logits(batch, index, logits)) {
+            throw std::runtime_error("Could not prepare parallel translation batch.");
+        }
+        return index;
+    }
+
+    double eval_lines(llama_batch_ext *batch) {
+        const auto start = Clock::now();
+        const auto result = llama_process(line_context.get(), LLAMA_PROCESS_TYPE_DECODE, batch);
+        check_cancelled();
+        if (result != 0) throw std::runtime_error("Parallel translation evaluation failed.");
+        return elapsed(start);
+    }
+
+    double eval_line_prefix(const std::vector<llama_token> &tokens) {
+        Batch batch(llama_batch_ext_init(line_context.get()), llama_batch_ext_free);
+        for (size_t index = 0; index < tokens.size(); ++index) {
+            add_line_token(batch.get(), 0, index, tokens[index], false);
+        }
+        return eval_lines(batch.get());
+    }
+
 public:
     enum class Sampling { Automatic, Greedy, Card };
     enum class WarmMode { Default, NoPrefix, Draft };
@@ -124,6 +197,137 @@ public:
         int draft_accepted;
     };
 
+    struct LineResult {
+        std::string text;
+        std::vector<llama_token> tokens;
+        size_t prompt_tokens = 0;
+        bool hit_limit = false;
+        llama_token stop = LLAMA_TOKEN_NULL;
+    };
+
+    struct LineStats {
+        std::vector<LineResult> results;
+        size_t prefill_tokens = 0;
+        size_t copied_tokens = 0;
+        double prefill_ms = 0;
+        double decode_ms = 0;
+        double setup_ms = 0;
+        double first_ms = -1;
+        double sampling_ms = 0;
+        double prepared_ms = 0;
+        std::vector<double> steps;
+    };
+
+    void discard_line_prefix() { prepared_tokens = 0; }
+
+    void prepare_line_prefix(const std::string &prefix, int threads, CpuTuning tuning) {
+        prepared_tokens = 0;
+        const auto batch_threads = tuning.batch_threads == 0 ? threads : std::clamp(tuning.batch_threads, 1, 8);
+        const CpuAffinity affinity(tuning.big_cores, std::max(threads, batch_threads));
+        setup_lines(threads, tuning, batch_threads, affinity);
+        const auto tokens = user_tokens(llama_model_get_vocab(model.get()), prefix);
+        if (tokens.size() >= max_context_size) throw std::runtime_error("Parallel prefix is too long.");
+        llama_memory_clear(llama_get_memory(line_context.get()), false);
+        prepared_ms = eval_line_prefix(tokens);
+        prepared_prefix = prefix;
+        prepared_tokens = tokens.size();
+    }
+
+    LineStats translate_lines(const std::vector<std::string> &bodies, const std::string &prefix,
+                              const std::vector<int> &caps, int threads, CpuTuning tuning, bool copy_prefix) {
+        if (bodies.empty() || bodies.size() > max_line_sequences || bodies.size() != caps.size()) {
+            throw std::runtime_error("Invalid parallel translation size.");
+        }
+        const auto started = Clock::now();
+        const auto batch_threads = tuning.batch_threads == 0 ? threads : std::clamp(tuning.batch_threads, 1, 8);
+        const CpuAffinity affinity(tuning.big_cores, std::max(threads, batch_threads));
+        LineStats stats;
+        stats.setup_ms = setup_lines(threads, tuning, batch_threads, affinity);
+        const auto *vocab = llama_model_get_vocab(model.get());
+        const auto shared = user_tokens(vocab, prefix);
+        const auto memory = llama_get_memory(line_context.get());
+        const size_t sequences = bodies.size();
+        const bool prepared = std::exchange(prepared_tokens, 0) == shared.size() && prepared_prefix == prefix && copy_prefix;
+        if (!prepared) llama_memory_clear(memory, false);
+        using Sampler = std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)>;
+        std::vector<Sampler> samplers;
+        std::vector<std::vector<llama_token>> inputs;
+        size_t needed = copy_prefix ? shared.size() : 0;
+        for (size_t seq = 0; seq < sequences; ++seq) {
+            auto input = shared;
+            const auto body = assistant_input(vocab, bodies[seq]);
+            needed += (copy_prefix ? 0 : shared.size()) + body.size() + std::clamp(caps[seq], 1, max_generation);
+            input.insert(input.end(), body.begin(), body.end());
+            samplers.emplace_back(llama_sampler_chain_init(llama_sampler_chain_default_params()), llama_sampler_free);
+            auto *sampler = samplers.back().get();
+            llama_sampler_chain_add(sampler, llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, 1.05f, 0, 0));
+            llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
+            for (auto token : input) llama_sampler_accept(sampler, token);
+            inputs.push_back(std::move(input));
+        }
+        if (needed > llama_n_ctx(line_context.get())) throw std::runtime_error("Parallel translation batch is too long.");
+        if (copy_prefix) {
+            stats.prepared_ms = prepared ? prepared_ms : 0;
+            stats.prefill_ms = prepared ? prepared_ms : eval_line_prefix(shared);
+            stats.prefill_tokens = shared.size();
+            stats.copied_tokens = shared.size() * (sequences - 1);
+            for (size_t seq = 1; seq < sequences; ++seq) llama_memory_seq_cp(memory, 0, seq, 0, shared.size());
+        }
+        Batch batch(llama_batch_ext_init(line_context.get()), llama_batch_ext_free);
+        std::vector<int> logits(sequences, -1);
+        const size_t reuse = copy_prefix ? shared.size() : 0;
+        for (size_t seq = 0; seq < sequences; ++seq) {
+            const auto &input = inputs[seq];
+            stats.prefill_tokens += input.size() - reuse;
+            for (size_t pos = reuse; pos < input.size(); ++pos) {
+                const bool last = pos + 1 == input.size();
+                const auto index = add_line_token(batch.get(), seq, pos, input[pos], last);
+                if (last) logits[seq] = index;
+            }
+        }
+        stats.prefill_ms += eval_lines(batch.get());
+        stats.results.resize(sequences);
+        for (size_t seq = 0; seq < sequences; ++seq) stats.results[seq].prompt_tokens = inputs[seq].size();
+        std::vector<char> piece(256);
+        for (;;) {
+            check_cancelled();
+            llama_batch_ext_clear(batch.get());
+            bool pending = false;
+            for (size_t seq = 0; seq < sequences; ++seq) {
+                if (logits[seq] < 0) continue;
+                const auto sample_start = Clock::now();
+                const auto token = llama_sampler_sample(samplers[seq].get(), line_context.get(), logits[seq]);
+                stats.sampling_ms += elapsed(sample_start);
+                logits[seq] = -1;
+                auto &line = stats.results[seq];
+                if (llama_vocab_is_eog(vocab, token)) {
+                    line.stop = token;
+                    continue;
+                }
+                const auto position = inputs[seq].size() + line.tokens.size();
+                line.tokens.push_back(token);
+                int size = llama_token_to_piece(vocab, token, piece.data(), piece.size(), 0, false);
+                if (size < 0) {
+                    piece.resize(-size);
+                    size = llama_token_to_piece(vocab, token, piece.data(), piece.size(), 0, false);
+                }
+                if (size > 0) {
+                    if (stats.first_ms < 0) stats.first_ms = elapsed(started);
+                    line.text.append(piece.data(), size);
+                }
+                line.hit_limit = line.tokens.size() == static_cast<size_t>(std::clamp(caps[seq], 1, max_generation));
+                logits[seq] = add_line_token(batch.get(), seq, position, token, !line.hit_limit);
+                if (line.hit_limit) logits[seq] = -1;
+                pending = true;
+            }
+            if (!pending) break;
+            const auto step = eval_lines(batch.get());
+            stats.decode_ms += step;
+            stats.steps.push_back(step);
+        }
+        return stats;
+    }
+
     void cancel() { cancelled.store(true); }
     void reset_cancel() { cancelled.store(false); }
     const std::string &cpu_settings() const { return cpu_report; }
@@ -144,6 +348,8 @@ public:
                 const std::string &cache_directory = {}) {
         check_cancelled();
         if (model && path == new_path && !reload) return load_ms;
+        line_context.reset();
+        discard_line_prefix();
         context.reset();
         pool.reset();
         context_ms = 0;
@@ -202,7 +408,7 @@ public:
                     int max_output = 1024, const std::string &shared_prefix = {},
                     Sampling sampling = Sampling::Automatic, uint32_t seed = LLAMA_DEFAULT_SEED,
                     CpuTuning tuning = {}, bool detailed = false, std::vector<llama_token> *trace_tokens = nullptr,
-                    WarmMode warm_mode = WarmMode::Default) {
+                    WarmMode warm_mode = WarmMode::Default, llama_token *trace_stop = nullptr) {
         const auto started = Clock::now();
         check_cancelled();
         if (!model) throw std::runtime_error("No model is loaded.");
@@ -352,7 +558,10 @@ public:
         while (decoded < budget) {
             check_cancelled();
             const auto token = pending == LLAMA_TOKEN_NULL ? sample(-1) : std::exchange(pending, LLAMA_TOKEN_NULL);
-            if (llama_vocab_is_eog(vocab, token)) break;
+            if (llama_vocab_is_eog(vocab, token)) {
+                if (trace_stop) *trace_stop = token;
+                break;
+            }
             publish(token);
             const auto position = input.size() + decoded;
             auto draft = input.end();

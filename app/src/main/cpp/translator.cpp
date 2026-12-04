@@ -171,3 +171,65 @@ Java_io_github_nooobkevin_jpoffline_NativeEngine_nativeLoadProfile(JNIEnv *env, 
         stages.cache_status, static_cast<unsigned long long>(stages.cache_bytes), stages.cache_read_ms, stages.cache_write_ms);
     return env->NewStringUTF(profile);
 }
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_nooobkevin_jpoffline_NativeEngine_nativePrepareLines(JNIEnv *env, jobject, jlong handle,
+        jbyteArray prefix, jint threads, jint batch_threads, jint microbatch, jboolean big_cores, jboolean flash_auto) {
+    try {
+        engine(handle)->prepare_line_prefix(bytes(env, prefix), threads,
+            {batch_threads, microbatch, false, big_cores != 0, flash_auto != 0});
+    } catch (const std::exception &error) {
+        report(env, error);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_nooobkevin_jpoffline_NativeEngine_nativeDiscardLines(JNIEnv *, jobject, jlong handle) {
+    engine(handle)->discard_line_prefix();
+}
+
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_io_github_nooobkevin_jpoffline_NativeEngine_nativeTranslateLines(JNIEnv *env, jobject, jlong handle,
+        jobjectArray bodies, jbyteArray prefix, jintArray caps, jint threads, jint batch_threads,
+        jint microbatch, jboolean big_cores, jboolean flash_auto, jboolean copy_prefix, jobject sink) {
+    try {
+        const auto method = env->GetMethodID(env->GetObjectClass(sink), "onLine", "(I[BZ)V");
+        if (!method) return nullptr;
+        const auto count = env->GetArrayLength(bodies);
+        if (count < 1 || count > 8 || env->GetArrayLength(caps) != count) {
+            throw std::runtime_error("Invalid parallel translation size.");
+        }
+        std::vector<std::string> input;
+        std::vector<jint> limits(count);
+        env->GetIntArrayRegion(caps, 0, count, limits.data());
+        if (env->ExceptionCheck()) return nullptr;
+        for (int index = 0; index < count; ++index) {
+            auto array = static_cast<jbyteArray>(env->GetObjectArrayElement(bodies, index));
+            if (!array) throw std::runtime_error("Missing parallel translation prompt.");
+            input.push_back(bytes(env, array));
+            env->DeleteLocalRef(array);
+        }
+        const auto stats = engine(handle)->translate_lines(input, bytes(env, prefix), limits, threads,
+            {batch_threads, microbatch, false, big_cores != 0, flash_auto != 0}, copy_prefix);
+        std::vector<jdouble> values{static_cast<double>(stats.prefill_tokens), static_cast<double>(stats.copied_tokens),
+            stats.prefill_ms, stats.decode_ms, stats.setup_ms, stats.first_ms, stats.sampling_ms, stats.prepared_ms};
+        for (int index = 0; index < count; ++index) {
+            const auto &line = stats.results[index];
+            values.push_back(line.tokens.size());
+            values.push_back(line.prompt_tokens);
+            auto array = env->NewByteArray(line.text.size());
+            if (!array) return nullptr;
+            env->SetByteArrayRegion(array, 0, line.text.size(), reinterpret_cast<const jbyte *>(line.text.data()));
+            env->CallVoidMethod(sink, method, index, array, line.hit_limit ? JNI_TRUE : JNI_FALSE);
+            env->DeleteLocalRef(array);
+            if (env->ExceptionCheck()) return nullptr;
+        }
+        values.insert(values.end(), stats.steps.begin(), stats.steps.end());
+        auto result = env->NewDoubleArray(values.size());
+        if (result) env->SetDoubleArrayRegion(result, 0, values.size(), values.data());
+        return result;
+    } catch (const std::exception &error) {
+        report(env, error);
+        return nullptr;
+    }
+}

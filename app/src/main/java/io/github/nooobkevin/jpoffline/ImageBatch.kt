@@ -42,6 +42,27 @@ internal fun visibleFirst(lines: List<OcrLine>, viewport: ImageRect?): List<Int>
 
 internal data class ImagePrompt(val prefix: String, val body: String, val cap: Int)
 
+internal fun imageLinePrefix(target: Language) = TranslationRequest("", target).prompt("")
+
+internal fun <Item> imageLineGroups(items: List<Item>, prompt: (Item) -> ImagePrompt): List<List<Item>> {
+    val result = mutableListOf<List<Item>>()
+    var group = mutableListOf<Item>()
+    var cost = 0
+    for (item in items) {
+        val request = prompt(item)
+        val estimate = request.prefix.encodeToByteArray().size + request.body.encodeToByteArray().size + request.cap + 8
+        if (group.isNotEmpty() && (group.size == 8 || cost + estimate > 4096)) {
+            result += group
+            group = mutableListOf()
+            cost = 0
+        }
+        group += item
+        cost += estimate
+    }
+    if (group.isNotEmpty()) result += group
+    return result
+}
+
 internal enum class ImagePromptMode { Numbered, Delimiters, Structured }
 
 internal val defaultImagePromptMode = ImagePromptMode.Structured
@@ -213,6 +234,7 @@ internal fun runImageBatches(
     mode: ImagePromptMode = defaultImagePromptMode,
     fits: (ImagePrompt) -> Boolean = { true },
     customTerms: List<GlossaryMatch> = emptyList(),
+    independent: ((List<ImagePrompt>, (Int, String, Boolean) -> Unit) -> Unit)? = null,
     publish: (Int, String) -> Unit,
 ): ImageBatchResult {
     val receipt = plan.amounts.isNotEmpty() || plan.originals.values.any { it == "領収書" || it == "レシート" }
@@ -256,6 +278,29 @@ internal fun runImageBatches(
     fun keep(source: String) {
         if (exact(source) == null) keptOriginal++
         complete(source, source)
+    }
+
+    if (independent != null) {
+        val prefix = imageLinePrefix(target)
+        val requests = plan.copies.keys.map { source ->
+            source to ImagePrompt(prefix, terminologyBlock(matches(listOf(source)), target) + source, imageTokenCap(source, target))
+        }
+        for (group in imageLineGroups(requests) { it.second }) {
+            checkCancelled()
+            initialRequests++
+            independent(group.map { it.second }) { index, text, hitLimit ->
+                val source = group[index].first
+                val output = text.trim()
+                limited = limited || hitLimit
+                if (!hitLimit && output.isNotBlank() && '\n' !in output && preservesNumbers(source, output) &&
+                    validTerms(source, applyTerms(source, output))) {
+                    complete(source, output)
+                } else {
+                    keep(source)
+                }
+            }
+        }
+        return ImageBatchResult(initialRequests, 0, 0, limited, keptOriginal)
     }
 
     fun retryOne(source: String) {

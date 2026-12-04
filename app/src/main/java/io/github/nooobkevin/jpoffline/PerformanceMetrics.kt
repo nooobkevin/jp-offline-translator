@@ -14,11 +14,23 @@ internal enum class WarmMode(val nativeCode: Int, val label: String) {
     DRAFT(2, "prefix-on draft-on (experimental)"),
 }
 
+internal enum class ImageInference(val label: String, val parallel: Boolean = false, val copyPrefix: Boolean = false) {
+    PAGE("whole page"),
+    LINE_SEQUENTIAL("independent lines sequential"),
+    LINE_BATCH("independent lines parallel (up to 8)", parallel = true),
+    LINE_COPY("independent lines parallel + prefix copy", parallel = true, copyPrefix = true),
+    LINE_OCR_SERIAL("independent lines + OCR then prefix", parallel = true, copyPrefix = true),
+    LINE_OCR_OVERLAP("independent lines + OCR overlapping prefix", parallel = true, copyPrefix = true);
+
+    val runsOcr get() = this == LINE_OCR_SERIAL || this == LINE_OCR_OVERLAP
+}
+
 internal data class RunConfig(
     val backend: BackendPreference,
     val threads: Int = 4,
     val cpu: CpuTuning? = null,
     val warmMode: WarmMode = WarmMode.DEFAULT,
+    val imageInference: ImageInference = ImageInference.PAGE,
 ) {
     val tuning get() = cpu ?: CpuTuning(batchThreads = threads, residentPool = false)
     val extraCpuBuffers get() = backend != BackendPreference.CPU || tuning.extraBuffers
@@ -29,7 +41,7 @@ internal data class RunConfig(
             "flash=${if (flashAuto) "auto" else "off"} mmap=auto " +
             "pool=${if (cpu == null) "n/a" else if (residentPool) "resident" else "default"} kv=f16 " +
             "extra_buffers=${if (backend != BackendPreference.CPU) "n/a" else if (extraBuffers) "on" else "off"} " +
-            "warm_mode=${warmMode.nativeCode}"
+            "warm_mode=${warmMode.nativeCode} image_inference=${imageInference.name}"
     }
 }
 
@@ -78,22 +90,38 @@ internal data class InferenceTotals(
     val draftProposed: Int = 0,
     val draftAccepted: Int = 0,
     val sequences: Int = 0,
+    val sequenceTokens: List<Int> = emptyList(),
+    val sequencePromptTokens: List<Int> = emptyList(),
+    val copiedPrefixTokens: Int = 0,
+    val preparedPrefixMs: Double = 0.0,
+    val firstTokenRunMs: Double? = null,
 )
 
 internal class MetricsCollector(val detailed: Boolean) {
     var totals = InferenceTotals()
         private set
     var image: ImageCounts? = null
+    var ocrMs: Double? = null
+    var startNs = 0L
+    private var firstTokenOffsetMs: Double? = null
     private val samples = mutableListOf<Double>()
 
+    fun markFirstTokenOffset(nowNs: Long) {
+        firstTokenOffsetMs = (nowNs - startNs) / 1e6
+    }
+
     fun add(stats: InferenceStats) {
+        val first = stats.firstTokenMs.takeIf { it >= 0 }
         totals = with(totals) {
             InferenceTotals(prefillTokens + stats.prefillTokens, decodeTokens + stats.decodeTokens,
                 reusedTokens + stats.reusedTokens, prefillMs + stats.prefillMs, decodeMs + stats.decodeMs,
-                contextMs + stats.contextMs, firstTokenMs ?: stats.firstTokenMs.takeIf { it >= 0 },
+                contextMs + stats.contextMs, firstTokenMs ?: first,
                 samplingMs + stats.samplingMs, gpuPrefillWaitMs + stats.gpuPrefillWaitMs,
                 gpuDecodeWaitMs + stats.gpuDecodeWaitMs, draftProposed + stats.draftProposed,
-                draftAccepted + stats.draftAccepted, 1)
+                draftAccepted + stats.draftAccepted, maxOf(sequences, stats.sequenceTokens.size),
+                sequenceTokens + stats.sequenceTokens, sequencePromptTokens + stats.sequencePromptTokens,
+                copiedPrefixTokens + stats.copiedPrefixTokens, preparedPrefixMs + stats.preparedPrefixMs,
+                firstTokenRunMs ?: first?.let { tokenMs -> firstTokenOffsetMs?.plus(tokenMs) })
         }
         if (detailed) stats.decodeSamples.forEach { samples.add(it) }
     }
@@ -211,6 +239,7 @@ internal data class RunMetrics(
     val decode: DecodeSummary? = null,
     val thermalBefore: Int? = null,
     val thermalAfter: Int? = null,
+    val ocrMs: Double? = null,
 ) {
     fun fields(
         detailed: Boolean, loadStages: Boolean = true, includeImageCounts: Boolean = image != null,
@@ -237,17 +266,23 @@ internal data class RunMetrics(
         add("Repack cache write ms" to decimal(stages?.cacheWriteMs))
         add("Warmup ms (disabled)" to decimal(stages?.warmupMs))
         add("Context setup ms" to decimal(timings.contextMs))
-        add("Prompt tokens" to (timings.prefillTokens + timings.reusedTokens).toString())
+        add("Prompt tokens" to (timings.prefillTokens + timings.reusedTokens + timings.copiedPrefixTokens).toString())
         add("Prefill tokens" to timings.prefillTokens.toString())
         add("Decode tokens" to timings.decodeTokens.toString())
         add("Reused tokens" to timings.reusedTokens.toString())
         add("Draft tokens proposed" to timings.draftProposed.toString())
         add("Draft tokens accepted" to timings.draftAccepted.toString())
         add("n_seq" to timings.sequences.toString())
+        add("Copied prefix tokens" to timings.copiedPrefixTokens.toString())
+        add("Prompt tokens per sequence" to timings.sequencePromptTokens.joinToString(",").ifEmpty { "n/a" })
+        add("Generated tokens per sequence" to timings.sequenceTokens.joinToString(",").ifEmpty { "n/a" })
+        add("Prepared prefix eval ms" to decimal(timings.preparedPrefixMs))
+        add("OCR wall ms" to decimal(ocrMs))
         add("Effective decode tok/s (wall)" to rate(timings.decodeTokens, wallMs))
         add("Prefill tok/s" to rate(timings.prefillTokens, timings.prefillMs))
         add("Decode tok/s" to rate(timings.decodeTokens, timings.decodeMs))
         add("First token ms (native)" to decimal(timings.firstTokenMs))
+        add("First token ms (OCR-inclusive run)" to decimal(timings.firstTokenRunMs))
         add("Wall ms" to decimal(wallMs))
         add("Process RSS KiB" to (memory?.rssKiB?.toString() ?: "n/a"))
         add("Available system memory KiB" to (memory?.availableKiB?.toString() ?: "n/a"))
