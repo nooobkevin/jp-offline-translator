@@ -51,7 +51,9 @@ int main(int argc, char **argv) {
         require(!fs::exists(directory / "weights-1") && !fs::exists(directory / "weights-15"),
                 "unused higher slots were not cleaned");
         require(fs::exists(directory / "unrelated"), "unrelated cache file was removed");
+        std::ofstream(directory / "weights-15") << "stale slot on cache hit";
         check(directory, model, "hit");
+        require(!fs::exists(directory / "weights-15"), "cache hit did not clean unused higher slots");
         {
             std::fstream payload(directory / "weights-0", std::ios::binary | std::ios::in | std::ios::out);
             payload.seekp(-1, std::ios::end);

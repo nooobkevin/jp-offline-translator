@@ -33,6 +33,15 @@ class ImageBatchTest {
     }
 
     @Test
+    fun wideCopyBudgetsSharedPrefixOnceButStillBoundsBodyAndCap() {
+        val short = List(19) { ImagePrompt("a".repeat(260), "line", 16) }
+        assertEquals(listOf(14, 5), imageLineGroups(short, 16) { it }.map { it.size })
+        assertEquals(listOf(16, 3), imageLineGroups(short, 16, copyPrefix = true) { it }.map { it.size })
+        val long = List(8) { ImagePrompt("a".repeat(220), "駅".repeat(252), 512) }
+        assertEquals(listOf(3, 3, 2), imageLineGroups(long, 16, copyPrefix = true) { it }.map { it.size })
+    }
+
+    @Test
     fun keepsNumericPricesDatesIdsAndSymbolsWithoutSkippingWords() {
         val keep = listOf("１２：３０", "￥1,100", " −￥300 ", "2026年12月3日 16:51", "AB-381", "#ab-381",
             "2026-12-03T16:51", "100円", "USD 12.50", "¥€+$=-", "%", "Gate A", "12:00–14:30")

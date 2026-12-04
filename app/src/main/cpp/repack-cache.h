@@ -277,12 +277,13 @@ public:
             entry.fd = -1;
             published = true;
         }
-        if (published) {
-            if (!unavailable) {
-                for (size_t slot = index; slot < max_entries; ++slot) {
-                    unlink((directory + "/weights-" + std::to_string(slot)).c_str());
-                }
+        bool removed = false;
+        if (!entries.empty() && !unavailable) {
+            for (size_t slot = index; slot < max_entries; ++slot) {
+                if (unlink((directory + "/weights-" + std::to_string(slot)).c_str()) == 0) removed = true;
             }
+        }
+        if (published || removed) {
             const int dir_fd = open(directory.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY);
             if (dir_fd >= 0) {
                 fsync(dir_fd);

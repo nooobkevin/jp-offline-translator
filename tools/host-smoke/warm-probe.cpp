@@ -55,6 +55,10 @@ int main(int argc, char **argv) {
         for (int trial = 0; trial < 2; ++trial) {
             baseline_matches += run(prompts[1], prefix, Mode::NoPrefix).first == full.first;
         }
+        if (baseline_matches != 3) {
+            std::cerr << "Full-length baseline was not repeatable: " << baseline_matches << "/3\n";
+            return 1;
+        }
         const auto reuse = run(prompts[1], prefix, Mode::Default);
         if (reuse.second.reused_tokens == 0) return 1;
         const auto first = run(prompts[1], prefix, Mode::Draft);

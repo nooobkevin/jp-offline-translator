@@ -24,6 +24,6 @@ jobs:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;28.2.13676358 cmake;3.31.6'
           log-accepted-android-sdk-licenses: 'false'
       - name: Verify unit tests, compile instrumented tests, and build offline Vulkan APK
-        run: ./gradlew testDebugUnitTest assembleDebugAndroidTest :app:checkDebugOfflineManifest assembleDebug
+        run: ./gradlew testDebugUnitTest assembleDebugAndroidTest :app:checkDebugOfflineManifest :app:checkReleaseOfflineManifest lintDebug assembleDebug
       - name: Skip model smoke (no GGUF in CI)
         run: bash tools/host-smoke/run.sh

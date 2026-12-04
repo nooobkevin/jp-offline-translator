@@ -23,8 +23,15 @@ mkdir "$work_dir/packed" "$work_dir/policy"
 "$build_dir/host-cache-policy" "$work_dir/policy"
 for expected in miss hit; do
     JP_PROBE_TOKEN_TRACE="$work_dir/$expected.ids" \
-        "$build_dir/host-load-probe" "$GGUF_PATH" mmap repack short "$work_dir/packed" |
+        "$build_dir/host-load-probe" "$GGUF_PATH" mmap repack short "$work_dir/packed" 2>"$work_dir/$expected.log" |
         tee "$work_dir/$expected.tsv"
+    cat "$work_dir/$expected.log" >&2
+    if [[ "$expected" == miss ]] &&
+        grep -Eq '(^|[[:space:]])AMX[[:space:]]+model buffer size' "$work_dir/$expected.log" &&
+        awk -F '\t' '$1 == "load" && $10 == "disabled" { found = 1 } END { exit !found }' "$work_dir/$expected.tsv"; then
+        echo "SKIP: model is packed by AMX, which bypasses the packed-weight cache."
+        exit 0
+    fi
     awk -F '\t' -v expected="$expected" '$1 == "load" && $10 == expected { found = 1 } END { exit !found }' \
         "$work_dir/$expected.tsv" || { echo "FAIL: expected packed-weight cache $expected" >&2; exit 1; }
     test -s "$work_dir/$expected.ids"

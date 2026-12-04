@@ -425,11 +425,13 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             return stats.hitLimit
         }
         val variant = config.imageInference
+        var firstGroup = true
         val independent: ((List<ImagePrompt>, (Int, String, Boolean) -> Unit) -> Unit)? =
             if (variant == ImageInference.PAGE) null else { prompts, publish ->
                 ensureLoaded()
                 if (variant.parallel) {
-                    if (variant.runsOcr) metrics?.markFirstTokenOffset(SystemClock.elapsedRealtimeNanos())
+                    if (firstGroup && variant.runsOcr) metrics?.markFirstTokenOffset(SystemClock.elapsedRealtimeNanos())
+                    firstGroup = false
                     val stats = engine.translateLines(prompts, config) { index, bytes, limited ->
                         checkCancelled()
                         publish(index, bytes.decodeToString(), limited)
@@ -449,6 +451,8 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             fits = { prompt -> ensureLoaded(); engine.promptFits(prompt) },
             translate = ::translate,
             independent = independent,
+            independentWidth = variant.width,
+            independentCopyPrefix = variant.copyPrefix,
             publish = { index, text ->
                 completed[index] = text
                 if (throttle.ready(SystemClock.elapsedRealtime())) display()
@@ -464,7 +468,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             " prefill_tokens=$prefillTokens prefill_ms=$prefillMs decode_tokens=$decodeTokens decode_ms=$decodeMs" +
             " reused_tokens=$reusedTokens requests=${result.initialRequests + result.fallbackRequests}" +
             " primary_requests=${result.initialRequests} retries=${result.fallbackRequests} fallback_rows=${result.fallbackRows}" +
-            " kept_original_chunks=${result.keptOriginal} context_ms=$contextMs ${if (ready) engine.settingsUsed else ""}")
+            " kept_original_chunks=${result.keptOriginal} context_ms=$contextMs ${if (ready) engine.settingsUsed(variant.parallel) else ""}")
         val duration = String.format(Locale.US, "%.2f s", elapsed / 1000.0)
         update {
             val warning = if (result.keptOriginal > 0) " Some unverified text was kept in Japanese."
@@ -556,25 +560,19 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                                 when (step.scope) {
                                     DeviceTestScope.IMAGE -> {
                                         val variant = step.config.imageInference
-                                        if (variant.runsOcr) {
+                                        val lines = if (variant.runsOcr) {
                                             val prepare = {
                                                 engine.prepareLines(imageLinePrefix(input.imageTarget), step.config)
                                             }
-                                            try {
-                                                load(step.config)
-                                                val lines = readImageLines(checkNotNull(photo).bitmap, onSubmitted = {
-                                                    if (variant == ImageInference.LINE_OCR_OVERLAP) prepare()
-                                                }, onOcrMs = { collector?.ocrMs = it })
+                                            load(step.config)
+                                            readImageLines(checkNotNull(photo).bitmap, onSubmitted = {
+                                                if (variant == ImageInference.LINE_OCR_OVERLAP) prepare()
+                                            }, onOcrMs = { collector?.ocrMs = it }).also {
                                                 if (variant == ImageInference.LINE_OCR_SERIAL) prepare()
-                                                translateLines(lines, input.imageTarget, step.config, viewport = null,
-                                                    metrics = collector, sweep = true)
-                                            } finally {
-                                                engine.discardLines()
                                             }
-                                        } else {
-                                            translateLines(photoLines, input.imageTarget,
-                                                step.config, viewport = null, metrics = collector, sweep = true)
-                                        }
+                                        } else photoLines
+                                        translateLines(lines, input.imageTarget,
+                                            step.config, viewport = null, metrics = collector, sweep = true)
                                         if ((collector?.image?.lines ?: 0) > 0) RunOutcome.OK else RunOutcome.EMPTY
                                     }
                                     DeviceTestScope.BENCHMARK -> benchmarkOnce(step.config, collector, log = false)
@@ -587,6 +585,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                         update { it.copy(restoringComparison = true, status = "Restoring your backend…", progress = null,
                             imageOutput = input.imageOutput, imageTranslations = input.imageTranslations) }
                         ResidentInference.prepareRestore(operationOwner)
+                        engine.discardLines()
                         engine.close()
                         restored = comparisonAttempt(onFailure = { false }) {
                             if (modelFile() != null) load(config)
@@ -620,7 +619,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         checkCancelled()
         metrics?.add(stats)
         if (log) {
-            Log.i("JPTranslator", "Benchmark: backend=${engine.actualBackend?.format(arm64)} ${engine.settingsUsed}" +
+            Log.i("JPTranslator", "Benchmark: backend=${engine.actualBackend?.format(arm64)} ${engine.settingsUsed()}" +
                 " load_ms=${stats.loadMs} reloaded=${engine.completedLoads != before} context_ms=${stats.contextMs}" +
                 " prefill_tokens=${stats.prefillTokens} prefill_ms=${stats.prefillMs}" +
                 " decode_tokens=${stats.decodeTokens} decode_ms=${stats.decodeMs} first_token_ms=${stats.firstTokenMs}" +
@@ -669,7 +668,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         val thermalAfter = runCatching { power?.currentThermalStatus }.getOrNull()
         val metrics = RunMetrics(
             screen, config, MeasuredBackend.from(actual), FallbackReason.from(actual),
-            ObservedSettings.read(if (actual != null) engine.settingsUsed else ""),
+            ObservedSettings.read(if (actual != null) engine.settingsUsed(config.imageInference.parallel) else ""),
             LoadMetrics.read(if (actual != null) engine.loadProfile else "", engine.completedLoads != loadsBefore),
             resident, collector.totals, wallMs, frameResult.takeIf { it.frames > 0 },
             runCatching { memorySnapshot() }.getOrNull(),

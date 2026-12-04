@@ -14,11 +14,20 @@ internal enum class WarmMode(val nativeCode: Int, val label: String) {
     DRAFT(2, "prefix-on draft-on (experimental)"),
 }
 
-internal enum class ImageInference(val label: String, val parallel: Boolean = false, val copyPrefix: Boolean = false) {
+internal enum class ImageInference(
+    val label: String,
+    val parallel: Boolean = false,
+    val copyPrefix: Boolean = false,
+    val width: Int = 8,
+) {
     PAGE("whole page"),
     LINE_SEQUENTIAL("independent lines sequential"),
     LINE_BATCH("independent lines parallel (up to 8)", parallel = true),
     LINE_COPY("independent lines parallel + prefix copy", parallel = true, copyPrefix = true),
+    LINE_COPY_WIDE("independent lines + prefix copy (up to 16, 3/4 big cores)",
+        parallel = true, copyPrefix = true, width = 16),
+    LINE_COPY_WIDE_SYSTEM("independent lines + prefix copy (up to 16, 4/6 system cores)",
+        parallel = true, copyPrefix = true, width = 16),
     LINE_OCR_SERIAL("independent lines + OCR then prefix", parallel = true, copyPrefix = true),
     LINE_OCR_OVERLAP("independent lines + OCR overlapping prefix", parallel = true, copyPrefix = true);
 

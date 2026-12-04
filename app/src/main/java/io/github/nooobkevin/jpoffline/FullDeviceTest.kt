@@ -55,8 +55,16 @@ internal fun fullDeviceTestPlan(hasPhoto: Boolean, current: RunConfig): List<Ful
         addSeries(DeviceTestScope.BENCHMARK, RunConfig(BackendPreference.CPU, 3, benchmarkCpu), 3)
         addSeries(DeviceTestScope.BENCHMARK, RunConfig(BackendPreference.CPU, 3, benchmarkCpu.copy(extraBuffers = true)), 3)
         for (variant in ImageInference.entries.drop(1)) {
+            val wide = imageCpu.tuning.copy(microbatch = 512, residentPool = false, flashAuto = true)
+            val cpu = when (variant) {
+                ImageInference.LINE_COPY_WIDE -> imageCpu.copy(threads = 3,
+                    cpu = wide.copy(batchThreads = 4, bigCores = true))
+                ImageInference.LINE_COPY_WIDE_SYSTEM -> imageCpu.copy(threads = 4,
+                    cpu = wide.copy(batchThreads = 6, bigCores = false))
+                else -> imageCpu
+            }
             add(FullDeviceTestStep(size + 1, DeviceTestScope.IMAGE,
-                imageCpu.copy(imageInference = variant, warmMode = WarmMode.NO_PREFIX),
+                cpu.copy(imageInference = variant, warmMode = WarmMode.NO_PREFIX),
                 BenchmarkTrial.WARM_FIRST))
         }
     }

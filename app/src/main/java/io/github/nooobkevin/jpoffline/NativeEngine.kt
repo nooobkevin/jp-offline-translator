@@ -92,7 +92,7 @@ internal class NativeEngine {
     val actualBackend get() = backend.actual
     var completedLoads = 0
         private set
-    val settingsUsed get() = if (handle == 0L) "" else nativeSettings(handle)
+    fun settingsUsed(parallel: Boolean = false) = if (handle == 0L) "" else nativeSettings(handle, parallel)
     val loadProfile get() = if (handle == 0L) "" else nativeLoadProfile(handle)
 
     private fun start(): Long {
@@ -153,7 +153,8 @@ internal class NativeEngine {
         val tuning = config.tuning
         val stats = nativeTranslateLines(start(), prompts.map { it.body.encodeToByteArray() }.toTypedArray(),
             prefix.encodeToByteArray(), prompts.map { it.cap }.toIntArray(), config.threads, tuning.batchThreads,
-            tuning.microbatch, tuning.bigCores, tuning.flashAuto, config.imageInference.copyPrefix, sink)
+            tuning.microbatch, tuning.bigCores, tuning.flashAuto, config.imageInference.copyPrefix,
+            config.imageInference.width, sink)
         val counts = prompts.indices.map { stats[8 + 2 * it].toInt() }
         val promptCounts = prompts.indices.map { stats[9 + 2 * it].toInt() }
         return InferenceStats(0.0, 0.0, 0.0, false, stats[0].toInt(), counts.sum(), stats[2], stats[3], 0,
@@ -215,13 +216,13 @@ internal class NativeEngine {
     private external fun nativeDiscardLines(handle: Long)
     private external fun nativeTranslateLines(
         handle: Long, bodies: Array<ByteArray>, prefix: ByteArray, caps: IntArray, threads: Int, batchThreads: Int,
-        microbatch: Int, bigCores: Boolean, flashAuto: Boolean, copyPrefix: Boolean, sink: LineSink,
+        microbatch: Int, bigCores: Boolean, flashAuto: Boolean, copyPrefix: Boolean, width: Int, sink: LineSink,
     ): DoubleArray
 
     private external fun create(): Long
     private external fun destroy(handle: Long)
     private external fun setCancelled(handle: Long, cancelled: Boolean)
-    private external fun nativeSettings(handle: Long): String
+    private external fun nativeSettings(handle: Long, parallel: Boolean): String
     private external fun nativeLoadProfile(handle: Long): String
     private external fun nativePromptFits(handle: Long, body: ByteArray, prefix: ByteArray, cap: Int): Boolean
     private external fun load(
