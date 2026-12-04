@@ -41,10 +41,10 @@ internal fun comparisonPlan(configs: List<RunConfig> = DEFAULT_COMPARISON_CONFIG
         }
     }.flatMap { config -> BenchmarkTrial.entries.map { BenchmarkStep(config, it) } }
 
-internal fun runComparisonPlan(
-    plan: List<BenchmarkStep>,
+internal fun <Step> runComparisonPlan(
+    plan: List<Step>,
     checkCancelled: () -> Unit,
-    perform: (BenchmarkStep) -> Unit,
+    perform: (Step) -> Unit,
     restore: () -> Unit,
 ) {
     try {

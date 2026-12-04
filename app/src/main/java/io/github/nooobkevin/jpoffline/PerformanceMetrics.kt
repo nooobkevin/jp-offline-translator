@@ -119,11 +119,13 @@ internal data class LoadMetrics(
 
 internal class ObservedSettings private constructor(private val fields: List<String>) {
     fun label(load: LoadMetrics): String = (fields + listOf(
-        "mmap=${load.mode ?: "n/a"}", "mapped_MiB=${decimal(load.mappedMiB)}", "repacked_MiB=${decimal(load.repackedMiB)}",
-        "extra_buffers=${load.extraBuffers ?: "n/a"}",
+        "mmap=${load.mode?.takeIf { it in loadModes } ?: "n/a"}",
+        "mapped_MiB=${decimal(load.mappedMiB)}", "repacked_MiB=${decimal(load.repackedMiB)}",
+        "extra_buffers=${load.extraBuffers?.takeIf { it == "on" || it == "off" } ?: "n/a"}",
     )).joinToString(" ")
 
     companion object {
+        private val loadModes = setOf("auto", "none", "mmap", "mlock", "mmap+mlock", "dio", "unknown")
         private val formats = mapOf(
             "decode_threads" to Regex("[1-8]"), "prefill_threads" to Regex("[1-8]"),
             "ubatch" to Regex("[0-9]{1,4}"), "affinity" to Regex("""system|\d{1,4}(,\d{1,4}){3}"""),
@@ -192,7 +194,9 @@ internal data class RunMetrics(
     val thermalBefore: Int? = null,
     val thermalAfter: Int? = null,
 ) {
-    fun fields(detailed: Boolean, loadStages: Boolean = true): List<Pair<String, String>> = buildList {
+    fun fields(
+        detailed: Boolean, loadStages: Boolean = true, includeImageCounts: Boolean = image != null,
+    ): List<Pair<String, String>> = buildList {
         add("Requested backend" to config.backend.name)
         add("Backend used" to backend.label)
         add("Fallback reason" to (fallback?.label ?: "n/a"))
@@ -225,12 +229,12 @@ internal data class RunMetrics(
         add("Frame reports" to (frames?.frames?.toString() ?: "n/a"))
         add("Dropped frame reports" to (frames?.reportsDropped?.toString() ?: "n/a"))
         add("Result" to outcome.name.lowercase(Locale.ROOT))
-        image?.let {
-            add("Image output lines" to it.lines.toString())
-            add("Image lines submitted for translation" to (it.linesSubmitted?.toString() ?: "n/a"))
-            add("Image requests" to it.requests.toString())
-            add("Image fallback rows" to it.fallbackRows.toString())
-            add("Image kept chunks" to it.keptChunks.toString())
+        if (includeImageCounts) {
+            add("Image output lines" to (image?.lines?.toString() ?: "n/a"))
+            add("Image lines submitted for translation" to (image?.linesSubmitted?.toString() ?: "n/a"))
+            add("Image requests" to (image?.requests?.toString() ?: "n/a"))
+            add("Image fallback rows" to (image?.fallbackRows?.toString() ?: "n/a"))
+            add("Image kept chunks" to (image?.keptChunks?.toString() ?: "n/a"))
         }
         if (detailed) {
             add("Decode samples" to (decode?.count?.toString() ?: "n/a"))
@@ -271,4 +275,4 @@ internal data class RunMetrics(
 }
 
 private fun rate(tokens: Int, ms: Double) = if (ms > 0) decimal(tokens * 1000.0 / ms) else "n/a"
-private fun decimal(value: Double?) = value?.takeIf(Double::isFinite)?.let { String.format(Locale.US, "%.2f", it) } ?: "n/a"
+internal fun decimal(value: Double?) = value?.takeIf(Double::isFinite)?.let { String.format(Locale.US, "%.2f", it) } ?: "n/a"

@@ -185,6 +185,15 @@ private fun TranslatorScreen(translator: TranslatorModel) {
             if (state.metricsOptions.enabled || state.screen == Screen.Benchmark) {
                 MetricsSwitch("Detailed metrics", state.metricsOptions.detailed, !state.busy, translator::enableDetailedMetrics)
             }
+            if (state.screen == Screen.Image || state.screen == Screen.Benchmark) {
+                Button(onClick = translator::runFullTest, enabled = !state.busy) { Text(FULL_DEVICE_TEST_LABEL) }
+                state.fullDeviceTest?.let { result ->
+                    val block = remember(result) { result.copyText() }
+                    OutlinedButton(onClick = { copyReport(context, FULL_DEVICE_TEST_LABEL, block) }, enabled = !state.busy) {
+                        Text("Copy results")
+                    }
+                }
+            }
             when (state.screen) {
                 Screen.Text, Screen.Image -> {
                     val image = state.screen == Screen.Image

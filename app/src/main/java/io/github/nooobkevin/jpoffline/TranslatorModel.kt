@@ -59,6 +59,7 @@ internal data class TranslatorState(
     val metricsOptions: MetricsOptions = MetricsOptions(),
     val lastMetrics: RunMetrics? = null,
     val comparison: ComparisonResult? = null,
+    val fullDeviceTest: FullDeviceTestResult? = null,
     val restoringComparison: Boolean = false,
     val textTarget: Language = preferredLanguage(null),
     val imageTarget: Language = preferredLanguage(null),
@@ -352,6 +353,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
 
     private fun translateLines(
         lines: List<OcrLine>, target: Language, config: RunConfig, viewport: ImageRect?, metrics: MetricsCollector?,
+        sweep: Boolean = false,
     ) {
         val start = SystemClock.elapsedRealtime()
         val plan = imageBatchPlan(lines, viewport)
@@ -370,15 +372,15 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             it.copy(
                 imageOutput = completed.values.joinToString("\n"),
                 imageTranslations = completed.toMap(),
-                progress = completed.size.toFloat() / total,
-                status = "Translating: ${completed.size} / $total lines",
+                progress = if (sweep) it.progress else completed.size.toFloat() / total,
+                status = if (sweep) it.status else "Translating: ${completed.size} / $total lines",
             )
         }
-        update { it.copy(imageOutput = "", imageTranslations = emptyMap(), progress = 0f) }
+        update { it.copy(imageOutput = "", imageTranslations = emptyMap(), progress = if (sweep) it.progress else 0f) }
         var ready = false
         fun ensureLoaded() {
             if (ready) return
-            if (engine.actualBackend == null) update { it.copy(status = "Loading model…") }
+            if (!sweep && engine.actualBackend == null) update { it.copy(status = "Loading model…") }
             load(config)
             ready = true
         }
@@ -409,6 +411,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         metrics?.image = ImageCounts(completed.size, result.initialRequests + result.fallbackRequests,
             result.fallbackRows, result.keptOriginal, plan.parts.keys.sumOf { lines[it].sourceRows })
         display()
+        if (sweep) return
         val elapsed = SystemClock.elapsedRealtime() - start
         val loads = engine.completedLoads - loadsBefore
         Log.i("JPTranslator", "Image: wall_ms=$elapsed lines=$total loads=$loads load_ms=${if (loads == 0) 0.0 else loadMs}" +
@@ -474,6 +477,72 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             }
             val result = if (operationCancelled) "Comparison cancelled" else "Comparison complete (${rows.size} runs)"
             update { it.copy(status = if (restored) "$result; backend restored." else "$result; could not restore the backend.") }
+        }
+    }
+
+    fun runFullTest() {
+        val input = mutable.value
+        if (input.busy) return
+        val photo = input.image
+        val plan = prepareFullDeviceTest(photo != null, photo?.lines?.any { it.text.isNotBlank() } == true, input.runConfig)
+            .getOrElse { return error(checkNotNull(it.message)) }
+        val photoLines = checkNotNull(photo).lines
+        run("Preparing full test…") {
+            check(modelFile() != null) { "Import the GGUF before running the full test." }
+            val rows = mutableListOf<FullDeviceTestRow>()
+            var restored = false
+            update { it.copy(fullDeviceTest = null) }
+            try {
+                runFullDeviceTest(plan, DeviceTestSettings(input.runConfig, input.metricsOptions), ::checkCancelled,
+                    applySettings = { settings ->
+                        update { it.copy(backendPreference = settings.config.backend, threads = settings.config.threads,
+                            cpuTuning = settings.config.tuning, metricsOptions = settings.metrics) }
+                    },
+                    perform = { step, options ->
+                        update { it.copy(status = "${step.index}/${plan.size} · ${step.label}",
+                            progress = (step.index - 1).toFloat() / plan.size) }
+                        val (_, metrics) = measureRun(step.scope.screen, step.config, options,
+                            comparison = true, reload = step.reload) { collector ->
+                            comparisonAttempt(onFailure = {
+                                checkCancelled()
+                                RunOutcome.ERROR
+                            }) {
+                                when (step.scope) {
+                                    DeviceTestScope.IMAGE -> {
+                                        translateLines(photoLines, input.imageTarget, step.config, viewport = null,
+                                            metrics = collector, sweep = true)
+                                        if ((collector?.image?.lines ?: 0) > 0) RunOutcome.OK else RunOutcome.EMPTY
+                                    }
+                                    DeviceTestScope.BENCHMARK -> benchmarkOnce(step.config, collector, log = false)
+                                }
+                            }
+                        }
+                        rows += FullDeviceTestRow(step, checkNotNull(metrics))
+                    },
+                    restoreBackend = { config ->
+                        update { it.copy(restoringComparison = true, status = "Restoring your backend…", progress = null,
+                            imageOutput = input.imageOutput, imageTranslations = input.imageTranslations) }
+                        ResidentInference.prepareRestore(operationOwner)
+                        engine.close()
+                        restored = comparisonAttempt(onFailure = { false }) {
+                            if (modelFile() != null) load(config)
+                            true
+                        }
+                    },
+                )
+            } catch (_: CancellationException) {
+                update { it.copy(status = if (restored) "Full test cancelled; backend restored."
+                    else "Full test cancelled; could not restore the backend.") }
+                return@run
+            }
+            if (operationCancelled) {
+                update { it.copy(status = if (restored) "Full test cancelled; backend restored."
+                    else "Full test cancelled; could not restore the backend.") }
+            } else {
+                val result = FullDeviceTestResult(DeviceInfo(Build.MANUFACTURER, Build.MODEL), rows.toList())
+                update { it.copy(fullDeviceTest = result, status = if (restored) "Full test complete (${rows.size} runs)."
+                    else "Full test complete (${rows.size} runs); could not restore the backend.") }
+            }
         }
     }
 
