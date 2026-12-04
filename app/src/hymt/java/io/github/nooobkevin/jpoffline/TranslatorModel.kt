@@ -16,6 +16,9 @@ import android.provider.OpenableColumns
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,11 +26,13 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 private const val MODEL_NAME = "Hy-MT3-1.8B-Q4_K_M.gguf"
 private const val BENCHMARK_TEXT = "すみません、駅はどこですか？"
@@ -253,13 +258,34 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         run("Recognizing Japanese text…") { recognizeBitmap(bitmap, autoTranslate = true) }
     }
 
+    private suspend fun readImageLines(
+        bitmap: Bitmap,
+        onSubmitted: () -> Unit = {},
+        onOcrMs: ((Double) -> Unit)? = null,
+    ): List<OcrLine> {
+        checkCancelled()
+        val start = SystemClock.elapsedRealtimeNanos()
+        val recognizer = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
+        val completedAt = if (onOcrMs == null) null else AtomicLong()
+        val result = try {
+            val task = recognizer.process(InputImage.fromBitmap(bitmap, 0))
+            if (completedAt != null) {
+                task.addOnCompleteListener({ it.run() }) { completedAt.set(SystemClock.elapsedRealtimeNanos()) }
+            }
+            onSubmitted()
+            task.await()
+        } finally {
+            recognizer.close()
+        }
+        onOcrMs?.invoke(((completedAt?.get()?.takeIf { it > 0 } ?: SystemClock.elapsedRealtimeNanos()) - start) / 1e6)
+        checkCancelled()
+        return layoutOcr(result.toOcrLines(wholeBlocks = false), bitmap.imageSize).map(OcrUnit::line)
+    }
+
     private suspend fun recognizeBitmap(bitmap: Bitmap, autoTranslate: Boolean) {
         update { it.copy(image = OcrImage(bitmap, emptyList()), ocrText = "", imageOutput = "", imageTranslations = emptyMap()) }
-        checkCancelled()
         val start = SystemClock.elapsedRealtime()
-        val rawLines = recognizeJapanese(bitmap)
-        checkCancelled()
-        val lines = layoutOcr(rawLines, bitmap.imageSize).map(OcrUnit::line)
+        val lines = readImageLines(bitmap)
         val recognized = OcrImage(bitmap, lines)
         val hasModel = modelFile() != null
         Log.i("JPTranslator", "OCR: wall_ms=${SystemClock.elapsedRealtime() - start} lines=${lines.size}")
@@ -369,25 +395,46 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             load(config)
             ready = true
         }
+        fun translate(prompt: ImagePrompt, sink: (ByteArray) -> Unit): Boolean {
+            ensureLoaded()
+            val stats = engine.translate(prompt.body, config.threads, prompt.cap, prompt.prefix, config.tuning,
+                detailed = metrics?.detailed == true, warmMode = config.warmMode, onCpuFallback = ::showCpuFallback) { sink(it) }
+            checkCancelled()
+            metrics?.add(stats)
+            loadMs = stats.loadMs
+            prefillTokens += stats.prefillTokens
+            decodeTokens += stats.decodeTokens
+            reusedTokens += stats.reusedTokens
+            prefillMs += stats.prefillMs
+            decodeMs += stats.decodeMs
+            contextMs += stats.contextMs
+            return stats.hitLimit
+        }
+        val variant = config.imageInference
+        val independent: ((List<ImagePrompt>, (Int, String, Boolean) -> Unit) -> Unit)? =
+            if (variant == ImageInference.PAGE) null else { prompts, publish ->
+                ensureLoaded()
+                if (variant.parallel) {
+                    if (variant.runsOcr) metrics?.markFirstTokenOffset(SystemClock.elapsedRealtimeNanos())
+                    val stats = engine.translateLines(prompts, config) { index, bytes, limited ->
+                        checkCancelled()
+                        publish(index, bytes.decodeToString(), limited)
+                    }
+                    metrics?.add(stats)
+                } else {
+                    prompts.forEachIndexed { index, prompt ->
+                        val output = ByteArrayOutputStream()
+                        val limited = translate(prompt, output::write)
+                        publish(index, output.toString(Charsets.UTF_8.name()), limited)
+                    }
+                }
+            }
         val result = runImageBatches(
             plan, target, ::checkCancelled,
             customTerms = imageTerms(target),
             fits = { prompt -> ensureLoaded(); engine.promptFits(prompt) },
-            translate = { prompt, sink ->
-                ensureLoaded()
-                val stats = engine.translate(prompt.body, config.threads, prompt.cap, prompt.prefix, config.tuning,
-                    detailed = metrics?.detailed == true, warmMode = config.warmMode, onCpuFallback = ::showCpuFallback) { sink(it) }
-                checkCancelled()
-                metrics?.add(stats)
-                loadMs = stats.loadMs
-                prefillTokens += stats.prefillTokens
-                decodeTokens += stats.decodeTokens
-                reusedTokens += stats.reusedTokens
-                prefillMs += stats.prefillMs
-                decodeMs += stats.decodeMs
-                contextMs += stats.contextMs
-                stats.hitLimit
-            },
+            translate = ::translate,
+            independent = independent,
             publish = { index, text ->
                 completed[index] = text
                 if (throttle.ready(SystemClock.elapsedRealtime())) display()
@@ -494,8 +541,26 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
                             }) {
                                 when (step.scope) {
                                     DeviceTestScope.IMAGE -> {
-                                        translateLines(photoLines, input.imageTarget, step.config, viewport = null,
-                                            metrics = collector, sweep = true)
+                                        val variant = step.config.imageInference
+                                        if (variant.runsOcr) {
+                                            val prepare = {
+                                                engine.prepareLines(imageLinePrefix(input.imageTarget), step.config)
+                                            }
+                                            try {
+                                                load(step.config)
+                                                val lines = readImageLines(checkNotNull(photo).bitmap, onSubmitted = {
+                                                    if (variant == ImageInference.LINE_OCR_OVERLAP) prepare()
+                                                }, onOcrMs = { collector?.ocrMs = it })
+                                                if (variant == ImageInference.LINE_OCR_SERIAL) prepare()
+                                                translateLines(lines, input.imageTarget, step.config, viewport = null,
+                                                    metrics = collector, sweep = true)
+                                            } finally {
+                                                engine.discardLines()
+                                            }
+                                        } else {
+                                            translateLines(photoLines, input.imageTarget,
+                                                step.config, viewport = null, metrics = collector, sweep = true)
+                                        }
                                         if ((collector?.image?.lines ?: 0) > 0) RunOutcome.OK else RunOutcome.EMPTY
                                     }
                                     DeviceTestScope.BENCHMARK -> benchmarkOnce(step.config, collector, log = false)
@@ -550,13 +615,13 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         return if (output.toString(Charsets.UTF_8.name()).isBlank()) RunOutcome.EMPTY else RunOutcome.OK
     }
 
-    private fun measureRun(
+    private suspend fun measureRun(
         screen: Screen,
         config: RunConfig,
         options: MetricsOptions,
         comparison: Boolean = false,
         reload: Boolean = false,
-        action: (MetricsCollector?) -> RunOutcome,
+        action: suspend (MetricsCollector?) -> RunOutcome,
     ): Pair<RunOutcome, RunMetrics?> {
         val collector = if (options.enabled || comparison) MetricsCollector(options.detailed) else null
         val detailed = collector?.detailed == true
@@ -565,10 +630,12 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         val loadsBefore = engine.completedLoads
         val resident = !reload && (collector == null || modelFile()?.let { engine.isResident(it.absolutePath, config) } == true)
         val start = SystemClock.elapsedRealtimeNanos()
+        collector?.startNs = start
         frames.begin(System.nanoTime())
         val frameResult: TranslationFrameResult
+        val trace = "JPTranslator ${screen.label}"
         if (detailed) {
-            Trace.beginSection("JPTranslator ${screen.label}")
+            Trace.beginAsyncSection(trace, 0)
         }
         val outcome = try {
             if (reload) {
@@ -576,7 +643,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             }
             action(collector).also { checkCancelled() }
         } finally {
-            if (detailed) Trace.endSection()
+            if (detailed) Trace.endAsyncSection(trace, 0)
             frameResult = frames.finish()
             if (!comparison) {
                 Log.i("JPTranslator", "Frames: ${frameResult.label()} total=${frameResult.frames} reports_dropped=${frameResult.reportsDropped}")
@@ -592,7 +659,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             LoadMetrics.read(if (actual != null) engine.loadProfile else "", engine.completedLoads != loadsBefore),
             resident, collector.totals, wallMs, frameResult.takeIf { it.frames > 0 },
             runCatching { memorySnapshot() }.getOrNull(),
-            outcome, collector.image, collector.decodeSummary(), thermalBefore, thermalAfter,
+            outcome, collector.image, collector.decodeSummary(), thermalBefore, thermalAfter, collector.ocrMs,
         )
         if (options.enabled && !comparison) {
             update { it.copy(lastMetrics = metrics) }

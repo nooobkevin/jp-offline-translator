@@ -25,6 +25,10 @@ internal data class InferenceStats(
     val decodeSamples: DoubleArray,
     val draftProposed: Int = 0,
     val draftAccepted: Int = 0,
+    val sequenceTokens: List<Int> = listOf(decodeTokens),
+    val sequencePromptTokens: List<Int> = listOf(prefillTokens + reusedTokens),
+    val copiedPrefixTokens: Int = 0,
+    val preparedPrefixMs: Double = 0.0,
 )
 
 internal data class CpuTuning(
@@ -153,6 +157,29 @@ internal class NativeEngine : BlockingTranslationEngine<NativeSetup, BackendStat
     fun promptFits(prompt: ImagePrompt): Boolean =
         nativePromptFits(start(), prompt.body.encodeToByteArray(), prompt.prefix.encodeToByteArray(), prompt.cap)
 
+    fun prepareLines(prefix: String, config: RunConfig) = with(config.tuning) {
+        nativePrepareLines(start(), prefix.encodeToByteArray(), config.threads, batchThreads, microbatch, bigCores, flashAuto)
+    }
+
+    fun discardLines() {
+        if (handle != 0L) nativeDiscardLines(handle)
+    }
+
+    fun translateLines(prompts: List<ImagePrompt>, config: RunConfig, sink: LineSink): InferenceStats {
+        val prefix = prompts.first().prefix
+        require(prompts.all { it.prefix == prefix })
+        val tuning = config.tuning
+        val stats = nativeTranslateLines(start(), prompts.map { it.body.encodeToByteArray() }.toTypedArray(),
+            prefix.encodeToByteArray(), prompts.map { it.cap }.toIntArray(), config.threads, tuning.batchThreads,
+            tuning.microbatch, tuning.bigCores, tuning.flashAuto, config.imageInference.copyPrefix, sink)
+        val counts = prompts.indices.map { stats[8 + 2 * it].toInt() }
+        val promptCounts = prompts.indices.map { stats[9 + 2 * it].toInt() }
+        return InferenceStats(0.0, 0.0, 0.0, false, stats[0].toInt(), counts.sum(), stats[2], stats[3], 0,
+            stats[4], stats[5], stats[6], 0.0, 0.0, stats.copyOfRange(8 + 2 * prompts.size, stats.size),
+            sequenceTokens = counts, sequencePromptTokens = promptCounts, copiedPrefixTokens = stats[1].toInt(),
+            preparedPrefixMs = stats[7])
+    }
+
     fun translate(
         prompt: String,
         threads: Int,
@@ -195,6 +222,21 @@ internal class NativeEngine : BlockingTranslationEngine<NativeSetup, BackendStat
     fun interface TokenSink {
         @Keep fun onBytes(bytes: ByteArray)
     }
+
+    @Keep
+    fun interface LineSink {
+        @Keep fun onLine(index: Int, bytes: ByteArray, hitLimit: Boolean)
+    }
+
+    private external fun nativePrepareLines(
+        handle: Long, prefix: ByteArray, threads: Int, batchThreads: Int, microbatch: Int,
+        bigCores: Boolean, flashAuto: Boolean,
+    )
+    private external fun nativeDiscardLines(handle: Long)
+    private external fun nativeTranslateLines(
+        handle: Long, bodies: Array<ByteArray>, prefix: ByteArray, caps: IntArray, threads: Int, batchThreads: Int,
+        microbatch: Int, bigCores: Boolean, flashAuto: Boolean, copyPrefix: Boolean, sink: LineSink,
+    ): DoubleArray
 
     private external fun create(): Long
     private external fun destroy(handle: Long)

@@ -41,7 +41,9 @@ class FullDeviceTestTest {
             FullDeviceTestStep(12, bench, on, cold),
             FullDeviceTestStep(13, bench, on, warmFirst),
             FullDeviceTestStep(14, bench, on, warmSecond),
-        ), plan)
+        ) + ImageInference.entries.drop(1).mapIndexed { index, variant ->
+            FullDeviceTestStep(15 + index, image, imageCpu.copy(imageInference = variant, warmMode = WarmMode.NO_PREFIX), warmFirst)
+        }, plan)
         assertEquals(listOf(1, 3, 7, 9, 12), plan.filter { it.reload }.map { it.index })
     }
 
@@ -111,7 +113,7 @@ class FullDeviceTestTest {
         val table = block.lineSequence().filterNot { it.startsWith("#") }.map { it.split('\t') }.toList()
         val headers = table.first()
         val rows = table.drop(1)
-        assertEquals(14, rows.size)
+        assertEquals(19, rows.size)
         assertTrue(rows.all { it.size == headers.size })
         listOf("Step index", "scope", "Requested CPU repack", "CPU extra buffers used", "Mapped MiB", "Repacked MiB",
             "Wall ms", "First token ms (native)", "GPU prefill wait ms", "GPU decode wait ms", "Decode p50 ms",
@@ -124,8 +126,8 @@ class FullDeviceTestTest {
         assertEquals("hit", cell(3, "Repack cache status"))
         assertEquals("1200000000", cell(3, "Repack cache bytes"))
         assertEquals("501.00", cell(3, "Repack cache read ms"))
-        assertEquals("warm prefix-on draft-off", cell(2, "Trial"))
-        assertEquals("warm prefix-off draft-off", cell(4, "Trial"))
+        assertEquals("warm whole page prefix-on draft-off", cell(2, "Trial"))
+        assertEquals("warm whole page prefix-off draft-off", cell(4, "Trial"))
         assertEquals("warm prefix-on draft-on (experimental) first", cell(5, "Trial"))
         assertEquals("warm prefix-on draft-on (experimental) repeat", cell(6, "Trial"))
         assertEquals("image", cell(8, "scope"))

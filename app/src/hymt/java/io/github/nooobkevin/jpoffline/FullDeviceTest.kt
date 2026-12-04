@@ -3,7 +3,8 @@ package io.github.nooobkevin.jpoffline
 internal const val FULL_DEVICE_TEST_LABEL = "一鍵完整測試"
 internal const val FULL_DEVICE_TEST_NOTES =
     "Image CPU measures model open and re-open with the packed cache kept. Clear the repack cache before timing first open. " +
-        "Warm image rows compare prefix reuse and experimental target-verified drafting (first and repeat). " +
+        "Warm image speed experiments compare prefix reuse, drafting and independent lines (no page context). " +
+        "Only the last two rows include OCR; compare them to isolate overlap. " +
         "Benchmark repack Off first, then On. Reload does not clear Android’s filesystem cache; On-after-Off is not disk-cold."
 
 internal enum class DeviceTestScope(val key: String, val screen: Screen) {
@@ -23,8 +24,9 @@ internal data class FullDeviceTestStep(
     val trialLabel get() = cacheTrial?.label ?: when {
         scope != DeviceTestScope.IMAGE || reload -> trial.label
         config.backend != BackendPreference.CPU -> "warm 1/1"
+        config.imageInference != ImageInference.PAGE -> "warm ${config.imageInference.label} (experimental)"
         config.warmMode == WarmMode.DRAFT -> "warm ${config.warmMode.label} ${if (trial == BenchmarkTrial.WARM_FIRST) "first" else "repeat"}"
-        else -> "warm ${config.warmMode.label}"
+        else -> "warm whole page ${config.warmMode.label}"
     }
     val label get() = "${scope.screen.label} ${config.backend.name}" +
         (if (config.backend == BackendPreference.CPU) " repack-${if (config.extraCpuBuffers) "on" else "off"}" else "") +
@@ -52,6 +54,11 @@ internal fun fullDeviceTestPlan(hasPhoto: Boolean, current: RunConfig): List<Ful
         addSeries(DeviceTestScope.IMAGE, RunConfig(BackendPreference.GPU), 2)
         addSeries(DeviceTestScope.BENCHMARK, RunConfig(BackendPreference.CPU, 3, benchmarkCpu), 3)
         addSeries(DeviceTestScope.BENCHMARK, RunConfig(BackendPreference.CPU, 3, benchmarkCpu.copy(extraBuffers = true)), 3)
+        for (variant in ImageInference.entries.drop(1)) {
+            add(FullDeviceTestStep(size + 1, DeviceTestScope.IMAGE,
+                imageCpu.copy(imageInference = variant, warmMode = WarmMode.NO_PREFIX),
+                BenchmarkTrial.WARM_FIRST))
+        }
     }
 }
 
@@ -68,7 +75,7 @@ internal fun prepareFullDeviceTest(
 
 internal data class DeviceTestSettings(val config: RunConfig, val metrics: MetricsOptions)
 
-internal fun runFullDeviceTest(
+internal inline fun runFullDeviceTest(
     plan: List<FullDeviceTestStep>,
     previous: DeviceTestSettings,
     checkCancelled: () -> Unit,

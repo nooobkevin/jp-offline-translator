@@ -7,6 +7,7 @@ import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
@@ -32,8 +33,10 @@ internal suspend fun recognizeJapanese(
     bitmap: Bitmap,
     recognizer: TextRecognizer,
     wholeBlocks: Boolean,
-): List<OcrLine> = recognizer.process(InputImage.fromBitmap(bitmap, 0)).await()
-    .textBlocks.flatMapIndexed { block, recognizedBlock ->
+): List<OcrLine> = recognizer.process(InputImage.fromBitmap(bitmap, 0)).await().toOcrLines(wholeBlocks)
+
+internal fun Text.toOcrLines(wholeBlocks: Boolean): List<OcrLine> =
+    textBlocks.flatMapIndexed { block, recognizedBlock ->
         val areas = if (wholeBlocks) {
             listOf(Triple(recognizedBlock.text, recognizedBlock.boundingBox, recognizedBlock.cornerPoints))
         } else {
