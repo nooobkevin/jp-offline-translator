@@ -4,11 +4,9 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
 import android.graphics.Matrix
-import android.os.SystemClock
 import android.util.Size
 import androidx.activity.compose.BackHandler
 import androidx.camera.core.CameraSelector
-import androidx.camera.core.Camera
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
@@ -47,36 +45,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 internal fun CameraCapture(onClose: () -> Unit, onCapture: (Bitmap) -> Unit) {
-    BackHandler(onBack = onClose)
-    CameraPreview(onCapture = { bitmap, _ -> onCapture(bitmap) }) { camera, preview ->
-        Column(Modifier.fillMaxSize().padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Point at Japanese text", style = MaterialTheme.typography.titleMedium)
-            preview(Modifier.fillMaxWidth().weight(1f))
-            Text(camera.error ?: if (camera.capturing) "Capturing…" else "The photo is processed on this device and is not saved.")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(enabled = camera.ready, onClick = camera.takePhoto) { Text("Capture & translate") }
-                OutlinedButton(onClick = onClose) { Text("Back") }
-            }
-        }
-    }
-}
-
-internal data class CameraControls(
-    val ready: Boolean,
-    val capturing: Boolean,
-    val error: String?,
-    val torchAvailable: Boolean,
-    val torchOn: Boolean,
-    val toggleTorch: () -> Unit,
-    val takePhoto: () -> Unit,
-)
-
-@Composable
-internal fun CameraPreview(
-    immersive: Boolean = false,
-    onCapture: (Bitmap, Long) -> Unit,
-    content: @Composable (CameraControls, @Composable (Modifier) -> Unit) -> Unit,
-) {
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
     val main = remember(context) { ContextCompat.getMainExecutor(context) }
@@ -85,16 +53,15 @@ internal fun CameraPreview(
     val view = remember(context) {
         PreviewView(context).apply {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-            scaleType = if (immersive) PreviewView.ScaleType.FILL_CENTER else PreviewView.ScaleType.FIT_CENTER
+            scaleType = PreviewView.ScaleType.FIT_CENTER
         }
     }
     var capture by remember { mutableStateOf<ImageCapture?>(null) }
     var streaming by remember { mutableStateOf(false) }
     var capturing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var boundCamera by remember { mutableStateOf<Camera?>(null) }
-    var torchOn by remember { mutableStateOf(false) }
 
+    BackHandler(onBack = onClose)
     DisposableEffect(view, owner) {
         active.set(true)
         val preview = Preview.Builder().build()
@@ -106,10 +73,8 @@ internal fun CameraPreview(
                 ).build(),
             ).build()
         val stream = Observer<PreviewView.StreamState> { streaming = it == PreviewView.StreamState.STREAMING }
-        val torch = Observer<Int> { torchOn = it == androidx.camera.core.TorchState.ON }
         view.previewStreamState.observe(owner, stream)
         var bound: ProcessCameraProvider? = null
-        var cameraInstance: Camera? = null
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
             if (active.get()) {
@@ -118,10 +83,7 @@ internal fun CameraPreview(
                     val camera = if (provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) CameraSelector.DEFAULT_BACK_CAMERA
                     else CameraSelector.DEFAULT_FRONT_CAMERA
                     preview.setSurfaceProvider(view.surfaceProvider)
-                    cameraInstance = provider.bindToLifecycle(owner, camera, preview, still).also {
-                        if (immersive) it.cameraInfo.torchState.observe(owner, torch)
-                        boundCamera = it
-                    }
+                    provider.bindToLifecycle(owner, camera, preview, still)
                     bound = provider
                     capture = still
                 } catch (_: Exception) {
@@ -132,22 +94,17 @@ internal fun CameraPreview(
         onDispose {
             active.set(false)
             view.previewStreamState.removeObserver(stream)
-            if (immersive) cameraInstance?.cameraInfo?.torchState?.removeObserver(torch)
             bound?.unbind(preview, still)
         }
     }
 
-    content(CameraControls(
-        ready = streaming && capture != null && !capturing,
-        capturing = capturing,
-        error = error,
-        torchAvailable = boundCamera?.cameraInfo?.hasFlashUnit() == true,
-        torchOn = torchOn,
-        toggleTorch = { boundCamera?.cameraControl?.enableTorch(!torchOn) },
-        takePhoto = takePhoto@{
-                val still = capture ?: return@takePhoto
-                if (!streaming || capturing) return@takePhoto
-                val started = SystemClock.elapsedRealtime()
+    Column(Modifier.fillMaxSize().padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Point at Japanese text", style = MaterialTheme.typography.titleMedium)
+        AndroidView(factory = { view }, modifier = Modifier.fillMaxWidth().weight(1f))
+        Text(error ?: if (capturing) "Capturing…" else "The photo is processed on this device and is not saved.")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(enabled = streaming && capture != null && !capturing, onClick = {
+                val still = capture ?: return@Button
                 capturing = true
                 error = null
                 view.display?.let { still.targetRotation = it.rotation }
@@ -165,10 +122,7 @@ internal fun CameraPreview(
                             else if (bitmap == null) {
                                 capturing = false
                                 error = "Could not read the photo. Try again."
-                            } else {
-                                capturing = false
-                                deliver(bitmap, started)
-                            }
+                            } else deliver(bitmap)
                         }
                     }
 
@@ -181,8 +135,10 @@ internal fun CameraPreview(
                         }
                     }
                 })
-        },
-    )) { modifier -> AndroidView(factory = { view }, modifier = modifier) }
+            }) { Text("Capture & translate") }
+            OutlinedButton(onClick = onClose) { Text("Back") }
+        }
+    }
 }
 
 private fun decodeCapture(image: ImageProxy): Bitmap {

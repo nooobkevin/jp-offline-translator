@@ -2,358 +2,186 @@ package io.github.nooobkevin.jpoffline
 
 import android.app.Application
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
 import android.net.Uri
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.math.roundToInt
 
-private const val LiteImageEdge = 1600
-
-internal enum class LiteSource(val label: String) { Detect("✦ Detect language"), Japanese("Japanese") }
-
-internal data class LitePhoto(
-    val image: OcrImage,
-    val target: LiteTarget,
-    val translated: List<String> = emptyList(),
-    val prepared: List<PreparedOverlay> = emptyList(),
-    val token: Long = 0,
-)
+internal enum class LiteScreen(val label: String) { Image("Image"), Text("Text"), Benchmark("Benchmark") }
 
 internal data class LiteState(
-    val source: LiteSource = LiteSource.Detect,
+    val screen: LiteScreen = LiteScreen.Image,
     val target: LiteTarget = LiteTarget.Chinese,
     val packs: Map<LanguagePack, PackStatus> = LanguagePack.entries.associateWith { PackStatus(PackStage.Checking) },
-    val packsBusy: Boolean = false,
     val busy: Boolean = false,
     val status: String = "",
-    val photo: LitePhoto? = null,
-    val hasHistory: Boolean = false,
+    val image: OcrImage? = null,
+    val overlay: Map<Int, String> = emptyMap(),
+    val text: String = "",
+    val output: String = "",
     val rows: List<LiteBenchmarkRow> = emptyList(),
     val probe: SystemProbe? = null,
 ) {
     val ready get() = target.packs.all { packs[it]?.stage == PackStage.Ready }
 }
 
-private object LiteRuntime {
-    val backend = MlKitBackend()
-    val engine = MlKitEngine(backend)
-    val recognizer by lazy { TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build()) }
-}
-
 internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
+    private val backend = MlKitBackend()
+    private val engines = listOf(MlKitEngine(backend))
     private val mutable = MutableStateFlow(LiteState())
     val state = mutable.asStateFlow()
-    private var operation: Job? = null
-    private var generation = 0L
-    private var drawToken = 0L
-    private var history: LitePhoto? = null
-    private var latestCapture: Capture? = null
-    private var pendingDraw: Pair<Long, CompletableDeferred<Long>>? = null
-    private var opened = -1L
-    private var previewMs = -1L
-    private var warmup: Job? = null
-    private var warmupDoneMs = -1L
-    private var warmupMs = -1L
+    private var deferredUri: Uri? = null
 
-    private data class Capture(
-        val started: Long,
-        val target: LiteTarget,
-        val bitmap: Bitmap,
-        var units: Int = 0,
-        var ocrDone: Long = -1,
-        var translationDone: Long = -1,
-        var drawDone: Long = -1,
-        var token: Long = -1,
-    )
+    init { refreshPacks() }
 
-    fun opened(at: Long) {
-        opened = at
-        previewMs = -1
-        warmupDoneMs = -1
-        warmupMs = -1
+    fun select(screen: LiteScreen) = mutable.update { it.copy(screen = screen) }
+
+    fun target(target: LiteTarget) = mutable.update {
+        if (it.busy || target == it.target) it else it.copy(target = target, overlay = emptyMap(), output = "")
     }
 
-    fun startWarmup(at: Long, previewReady: Boolean) {
-        if (at != opened) return
-        if (previewReady && previewMs < 0) previewMs = now() - at
-        if (warmup != null) return
-        warmup = viewModelScope.launch {
-            if (previewReady) delay(100)
-            refreshPacks()
-            val start = now()
-            val current = mutable.value
-            if (current.busy) return@launch
-            try {
-                withContext(Dispatchers.IO) {
-                    val dummy = Bitmap.createBitmap(96, 48, Bitmap.Config.ARGB_8888)
-                    Canvas(dummy).apply {
-                        drawColor(Color.WHITE)
-                        drawText("日本語", 4f, 32f, Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 24f })
-                    }
-                    recognizeJapanese(dummy, LiteRuntime.recognizer, wholeBlocks = true)
-                    if (current.ready) LiteRuntime.engine.translateInstalled(LiteInput(current.target, listOf("日本語")))
-                }
-                if (opened == at) {
-                    warmupMs = now() - start
-                    warmupDoneMs = now() - at
-                }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (_: Exception) {
-                // A failed warm-up must never prevent real inference.
-            }
-        }
-    }
+    fun text(text: String) = mutable.update { it.copy(text = text, output = "") }
 
-    fun source(source: LiteSource) = mutable.update { it.copy(source = source) }
-
-    fun target(target: LiteTarget) {
-        if (mutable.value.busy || target == mutable.value.target) return
-        mutable.update { it.copy(target = target, photo = it.photo?.let { photo -> LitePhoto(photo.image, target) }) }
-        translate()
-    }
-
-    fun checkPacks() {
-        viewModelScope.launch { refreshPacks() }
-    }
-
-    private suspend fun refreshPacks() = packs {
-        val downloaded = withContext(Dispatchers.IO) { LiteRuntime.backend.downloaded() }
-        mutable.update { state -> state.copy(packs = LanguagePack.entries.associateWith { packStatus(downloaded, it) }) }
-    }
-
-    fun download() {
-        viewModelScope.launch {
-            packs {
-                val current = mutable.value
-                for (pack in current.target.packs) {
-                    if (current.packs[pack]?.stage == PackStage.Ready) continue
-                    withContext(Dispatchers.IO) {
-                        downloadPack(pack, LiteRuntime.backend, ::mlKitErrorCode) { status ->
-                            mutable.update { it.copy(packs = it.packs + (pack to status)) }
-                        }
-                    }
-                }
-            }
-            translate()
-        }
-    }
-
-    private suspend fun packs(work: suspend () -> Unit) {
-        if (mutable.value.packsBusy) return
-        mutable.update { it.copy(packsBusy = true) }
+    fun refreshPacks() = run("檢查語言包…") {
         try {
-            work()
+            val downloaded = withContext(Dispatchers.IO) { backend.downloaded() }
+            mutable.update { state -> state.copy(packs = LanguagePack.entries.associateWith { packStatus(downloaded, it) }) }
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             mutable.update { state -> state.copy(packs = LanguagePack.entries.associateWith {
                 PackStatus(PackStage.Failed, mlKitErrorCode(error))
             }) }
-        } finally {
-            mutable.update { it.copy(packsBusy = false) }
+        }
+    }
+
+    fun download() = run("下載語言包…") {
+        val current = mutable.value
+        for (pack in current.target.packs) {
+            if (current.packs[pack]?.stage == PackStage.Ready) continue
+            withContext(Dispatchers.IO) {
+                downloadPack(pack, backend, ::mlKitErrorCode) { status ->
+                    mutable.update { it.copy(packs = it.packs + (pack to status)) }
+                }
+            }
         }
     }
 
     fun recognize(uri: Uri) {
-        val started = now()
-        closePhoto()
-        run("Opening photo…") {
-            val bitmap = withContext(Dispatchers.IO) { decodeOcrBitmap(app.contentResolver, uri, LiteImageEdge) }
-            recognizeAndTranslate(bitmap, started)
+        if (mutable.value.busy) {
+            deferredUri = uri
+            return
+        }
+        run("正在辨識日文…") {
+            mutable.update { it.copy(screen = LiteScreen.Image, image = null, overlay = emptyMap()) }
+            val bitmap = withContext(Dispatchers.IO) { decodeOcrBitmap(app.contentResolver, uri) }
+            recognizeAndTranslate(bitmap)
         }
     }
 
-    fun recognizeCapture(bitmap: Bitmap, started: Long) =
-        run("Reading Japanese…") { recognizeAndTranslate(bitmap, started) }
+    fun recognizeCapture(bitmap: Bitmap) = run("正在辨識日文…") { recognizeAndTranslate(bitmap) }
 
-    private suspend fun ocr(bitmap: Bitmap) = withContext(Dispatchers.Default) {
-        OcrImage(bitmap, recognizeJapanese(bitmap, LiteRuntime.recognizer, wholeBlocks = true)
-            .filter { it.text.isNotBlank() })
-    }
+    private suspend fun ocr(bitmap: Bitmap) = OcrImage(bitmap, recognizeJapanese(bitmap, wholeBlocks = true)
+        .filter { it.text.isNotBlank() })
 
-    private suspend fun recognizeAndTranslate(source: Bitmap, started: Long) {
-        val bitmap = withContext(Dispatchers.Default) {
-            val longest = maxOf(source.width, source.height)
-            if (longest <= LiteImageEdge) source else {
-                val ratio = LiteImageEdge.toDouble() / longest
-                Bitmap.createScaledBitmap(source, (source.width * ratio).roundToInt().coerceAtLeast(1),
-                    (source.height * ratio).roundToInt().coerceAtLeast(1), true)
-            }
-        }
-        val capture = Capture(started, mutable.value.target, bitmap)
-        latestCapture = capture
-        mutable.update { it.copy(photo = LitePhoto(OcrImage(bitmap, emptyList()), it.target), status = "Reading Japanese…") }
+    private suspend fun recognizeAndTranslate(bitmap: Bitmap) {
         val image = ocr(bitmap)
-        capture.ocrDone = now()
-        capture.units = image.lines.size
-        mutable.update { it.copy(photo = LitePhoto(image, it.target)) }
-        when {
-            image.lines.isEmpty() -> mutable.update { it.copy(status = "No Japanese text found.") }
-            mutable.value.ready -> translatePhoto(image, capture.target, LiteRuntime.engine, capture)
-            else -> mutable.update { it.copy(status = "Download the offline language packs to translate.") }
-        }
-    }
-
-    fun translate() {
+        mutable.update { it.copy(image = image, overlay = emptyMap()) }
         val current = mutable.value
-        val image = current.photo?.image ?: return
-        if (!current.ready || image.lines.isEmpty()) return
-        run("Translating offline…") { translatePhoto(image, current.target, LiteRuntime.engine) }
-    }
-
-    private suspend fun translatePhoto(
-        image: OcrImage,
-        target: LiteTarget,
-        engine: MlKitEngine,
-        capture: Capture? = null,
-        draw: CompletableDeferred<Long>? = null,
-    ): Pair<LiteResult, Long> {
-        mutable.update { it.copy(status = "Translating offline…") }
-        val result = infer(engine, target, image.lines.map(OcrLine::text))
-        val done = now()
-        val prepared = withContext(Dispatchers.Default) {
-            overlayBackgrounds(image).map { (box, color) ->
-                prepareOverlay(OverlayLabel(box, result.lines[box.index], color))
-            }
+        when {
+            image.lines.isEmpty() -> mutable.update { it.copy(status = "找不到日文文字。") }
+            current.ready -> translateImage(image, current.target)
+            else -> mutable.update { it.copy(status = "辨識完成，請下載語言包。") }
         }
-        val token = ++drawToken
-        val photo = LitePhoto(image, target, result.lines, prepared, token)
-        capture?.let { it.translationDone = done; it.token = token }
-        if (draw != null) pendingDraw = token to draw else history = photo
-        mutable.update { it.copy(photo = photo, status = "", hasHistory = history != null) }
-        return result to done
     }
 
-    fun overlayDrawn(token: Long, time: Long) {
-        latestCapture?.let { if (it.token == token && it.drawDone < 0) it.drawDone = time }
-        pendingDraw?.let { (expected, draw) -> if (expected == token) draw.complete(time) }
+    fun translate() = run("正在離線翻譯…") {
+        val current = mutable.value
+        if (current.screen == LiteScreen.Image) {
+            current.image?.let { translateImage(it, current.target) }
+        } else {
+            val result = infer(current.target, listOf(current.text))
+            mutable.update { it.copy(output = result.lines.single(), status = "${result.elapsedMs} ms") }
+        }
     }
 
-    fun closePhoto() {
-        generation++
-        operation?.cancel()
-        pendingDraw = null
-        mutable.update { it.copy(photo = null, busy = false, status = "") }
+    private suspend fun translateImage(image: OcrImage, target: LiteTarget) {
+        val result = infer(target, image.lines.map(OcrLine::text))
+        mutable.update { it.copy(overlay = result.lines.withIndex().associate { line -> line.index to line.value },
+            status = "翻譯：${result.elapsedMs} ms") }
     }
 
-    fun showHistory() {
-        if (mutable.value.busy) return
-        history?.let { last -> mutable.update { it.copy(photo = last, target = last.target, status = "") } }
+    private suspend fun infer(target: LiteTarget, lines: List<String>): LiteResult = withContext(Dispatchers.IO) {
+        engine(target).translate(LiteInput(target, lines))
     }
 
-    private suspend fun infer(engine: MlKitEngine, target: LiteTarget, lines: List<String>) =
-        withContext(Dispatchers.IO) { engine.translateInstalled(LiteInput(target, lines)) }
-
-    private fun stages() = LiteStages(previewMs, warmupDoneMs, warmupMs)
+    private fun engine(target: LiteTarget): LiteEngine = checkNotNull(selectTranslationEngine(engines, target))
 
     fun benchmark() = run("Benchmark…") {
         val current = mutable.value
-        val bitmap = current.photo?.image?.bitmap
-        val capture = latestCapture?.takeIf { it.bitmap === bitmap }
-        val observed = capture?.let {
-            LiteBenchmarkRow(1, it.target.id, true, -1, it.units, -1,
-                elapsed(it.ocrDone, it.translationDone), elapsed(it.started, it.translationDone),
-                it.translationDone >= 0, stages().copy(
-                    captureToOcrMs = elapsed(it.started, it.ocrDone),
-                    ocrToTranslationMs = elapsed(it.ocrDone, it.translationDone),
-                    translationToDrawMs = elapsed(it.translationDone, it.drawDone),
-                    captureToDrawMs = elapsed(it.started, it.drawDone),
-                    width = it.bitmap.width, height = it.bitmap.height,
-                ))
-        }
-        mutable.update { it.copy(rows = listOfNotNull(observed)) }
+        val engineId = engine(current.target).id
+        val bitmap = current.image?.bitmap
+        mutable.update { it.copy(rows = emptyList()) }
         for (photo in if (bitmap == null) listOf(false) else listOf(true, false)) {
-            val backend = MlKitBackend()
-            val engine = MlKitEngine(backend)
-            try {
-                for (trial in 0..2) {
-                    val start = now()
-                    var ocrDone = -1L
-                    var translationDone = -1L
-                    var units = 0
-                    var translationMs = -1L
-                    var drawDone = -1L
-                    val ok = try {
-                        if (photo) {
-                            val image = ocr(checkNotNull(bitmap))
-                            ocrDone = now()
-                            units = image.lines.size
-                            if (units > 0) {
-                                val drawn = CompletableDeferred<Long>()
-                                val (result, done) = translatePhoto(image, current.target, engine, draw = drawn)
-                                translationDone = done
-                                translationMs = result.elapsedMs
-                                drawDone = withTimeoutOrNull(1_000) { drawn.await() } ?: -1
-                                pendingDraw = null
-                            }
-                        } else {
-                            units = 1
-                            translationMs = infer(engine, current.target, listOf("すみません、駅はどこですか？")).elapsedMs
-                            translationDone = now()
-                        }
-                        translationDone >= 0
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (_: Exception) {
-                        false
+            withContext(Dispatchers.IO) { backend.reset() }
+            for (trial in 0..2) {
+                val start = SystemClock.elapsedRealtime()
+                var ocrMs = 0L
+                var units = 0
+                var translationMs = -1L
+                val ok = try {
+                    val lines = if (photo) ocr(checkNotNull(bitmap)).lines.map(OcrLine::text)
+                        .also { ocrMs = SystemClock.elapsedRealtime() - start }
+                    else listOf("すみません、駅はどこですか？")
+                    units = lines.size
+                    if (lines.isEmpty()) false else {
+                        translationMs = infer(current.target, lines).elapsedMs
+                        true
                     }
-                    val row = LiteBenchmarkRow(engine.id, current.target.id, photo, trial, units, elapsed(start, ocrDone),
-                        translationMs, elapsed(start, translationDone), ok, stages().copy(
-                            ocrToTranslationMs = elapsed(ocrDone, translationDone),
-                            translationToDrawMs = elapsed(translationDone, drawDone),
-                            width = if (photo) bitmap?.width ?: -1 else -1,
-                            height = if (photo) bitmap?.height ?: -1 else -1,
-                        ))
-                    mutable.update { it.copy(rows = it.rows + row) }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    false
                 }
-            } finally {
-                withContext(NonCancellable + Dispatchers.IO) { backend.reset() }
+                val row = LiteBenchmarkRow(engineId, current.target.id, photo, trial, units, ocrMs, translationMs,
+                    SystemClock.elapsedRealtime() - start, ok)
+                mutable.update { it.copy(rows = it.rows + row) }
             }
         }
     }
 
-    fun probe() = run("Checking system translation…") {
+    fun probe() = run("正在查詢系統翻譯…") {
         val probe = withContext(Dispatchers.IO) { probeSystemTranslation(app) }
         mutable.update { it.copy(probe = probe) }
     }
 
     private fun run(message: String, work: suspend () -> Unit) {
         if (mutable.value.busy) return
-        val current = ++generation
         mutable.update { it.copy(busy = true, status = message) }
-        operation = viewModelScope.launch {
+        viewModelScope.launch {
             try {
                 work()
                 mutable.update { if (it.status == message) it.copy(status = "") else it }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                mutable.update { it.copy(status = "Operation failed (${mlKitErrorCode(error)}). Check the packs or try again.") }
+                mutable.update { it.copy(status = "操作失敗（${mlKitErrorCode(error)}）。請檢查語言包或重試。") }
             } finally {
-                if (current == generation) mutable.update { it.copy(busy = false) }
+                mutable.update { it.copy(busy = false) }
             }
+            deferredUri?.let { uri -> deferredUri = null; recognize(uri) }
         }
     }
-}
 
-private fun now() = SystemClock.elapsedRealtime()
-private fun elapsed(start: Long, end: Long) = if (start >= 0 && end >= start) end - start else -1
+    override fun onCleared() {
+        CoroutineScope(Dispatchers.IO).launch { backend.reset() }
+    }
+}

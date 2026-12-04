@@ -52,15 +52,9 @@ internal class MlKitEngine(private val backend: LiteBackend) : LiteEngine {
 
     override fun translate(input: LiteInput): LiteResult {
         check(prepare(input.target).containsAll(input.target.packs)) { "Language packs are not ready." }
-        return translateInstalled(input)
-    }
-
-    fun translateInstalled(input: LiteInput): LiteResult {
         val start = System.nanoTime()
         val unique = input.lines.filter(String::isNotBlank).distinct()
-        val translated = backend.translate(input.target, unique)
-        check(translated.size == unique.size)
-        val outputs = unique.zip(translated).toMap()
+        val outputs = unique.zip(backend.translate(input.target, unique)).toMap()
         val results = input.lines.map { outputs[it] ?: it }
         return LiteResult(results, (System.nanoTime() - start) / 1_000_000)
     }
@@ -76,33 +70,15 @@ internal data class LiteBenchmarkRow(
     val translationMs: Long,
     val totalMs: Long,
     val ok: Boolean,
-    val stages: LiteStages = LiteStages(),
 )
-
-internal data class LiteStages(
-    val openToPreviewMs: Long = -1,
-    val warmupDoneMs: Long = -1,
-    val warmupMs: Long = -1,
-    val captureToOcrMs: Long = -1,
-    val ocrToTranslationMs: Long = -1,
-    val translationToDrawMs: Long = -1,
-    val captureToDrawMs: Long = -1,
-    val width: Int = -1,
-    val height: Int = -1,
-) {
-    fun numbers() = listOf(openToPreviewMs, warmupDoneMs, warmupMs, captureToOcrMs, ocrToTranslationMs,
-        translationToDrawMs, captureToDrawMs, width, height)
-}
 
 internal fun List<LiteBenchmarkRow>.liteTsv(): String = buildString {
     append("engine\ttarget\tphoto\ttrial\tunits\tocr_ms\ttranslation_ms\ttotal_ms\tok")
-    append("\topen_to_preview_ms\twarmup_done_ms\twarmup_ms\tcapture_to_ocr_ms\tocr_to_translation_ms")
-    append("\ttranslation_to_draw_ms\tcapture_to_draw_ms\twidth_px\theight_px")
     for (row in this@liteTsv) {
         with(row) {
             append('\n')
-            append((listOf(engine, target, if (photo) 1 else 0, trial, units, ocrMs, translationMs,
-                totalMs, if (ok) 1 else 0) + stages.numbers()).joinToString("\t"))
+            append(listOf(engine, target, if (photo) 1 else 0, trial, units, ocrMs, translationMs,
+                totalMs, if (ok) 1 else 0).joinToString("\t"))
         }
     }
 }
