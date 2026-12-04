@@ -376,7 +376,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
             translate = { prompt, sink ->
                 ensureLoaded()
                 val stats = engine.translate(prompt.body, config.threads, prompt.cap, prompt.prefix, config.tuning,
-                    detailed = metrics?.detailed == true, onCpuFallback = ::showCpuFallback) { sink(it) }
+                    detailed = metrics?.detailed == true, warmMode = config.warmMode, onCpuFallback = ::showCpuFallback) { sink(it) }
                 checkCancelled()
                 metrics?.add(stats)
                 loadMs = stats.loadMs

@@ -23,6 +23,8 @@ internal data class InferenceStats(
     val gpuPrefillWaitMs: Double,
     val gpuDecodeWaitMs: Double,
     val decodeSamples: DoubleArray,
+    val draftProposed: Int = 0,
+    val draftAccepted: Int = 0,
 )
 
 internal data class CpuTuning(
@@ -88,6 +90,7 @@ internal data class NativeTranslation(
     val tuning: CpuTuning,
     val greedy: Boolean,
     val detailed: Boolean,
+    val warmMode: WarmMode,
     val onCpuFallback: (BackendStatus.Cpu) -> Unit,
     val sink: NativeEngine.TokenSink,
 )
@@ -158,21 +161,22 @@ internal class NativeEngine : BlockingTranslationEngine<NativeSetup, BackendStat
         tuning: CpuTuning,
         greedy: Boolean = false,
         detailed: Boolean = false,
+        warmMode: WarmMode = WarmMode.DEFAULT,
         onCpuFallback: (BackendStatus.Cpu) -> Unit,
         sink: TokenSink,
-    ): InferenceStats = translate(NativeTranslation(prompt, threads, cap, prefix, tuning, greedy, detailed, onCpuFallback, sink))
+    ): InferenceStats = translate(NativeTranslation(prompt, threads, cap, prefix, tuning, greedy, detailed, warmMode, onCpuFallback, sink))
 
     override fun translate(input: NativeTranslation): InferenceStats = with(input) {
         val body = prompt.encodeToByteArray()
         val sharedPrefix = prefix.encodeToByteArray()
         val stats = backend.translate(::isCancelled, ::unload, { loadCpu(it, threads) }, onCpuFallback, sink::onBytes) { emit ->
             translate(start(), body, threads, cap, sharedPrefix, tuning.batchThreads, tuning.microbatch,
-                tuning.residentPool, tuning.bigCores, tuning.flashAuto, greedy, detailed, TokenSink(emit))
+                tuning.residentPool, tuning.bigCores, tuning.flashAuto, greedy, detailed, warmMode.nativeCode, TokenSink(emit))
         }
         InferenceStats(
             stats[0], stats[1], stats[2], stats[3] != 0.0, stats[4].toInt(), stats[5].toInt(),
             stats[6], stats[7], stats[8].toInt(), stats[9], stats[10], stats[11], stats[12], stats[13],
-            stats.copyOfRange(14, stats.size),
+            stats.copyOfRange(16, stats.size), stats[14].toInt(), stats[15].toInt(),
         )
     }
 
@@ -214,6 +218,7 @@ internal class NativeEngine : BlockingTranslationEngine<NativeSetup, BackendStat
         flashAuto: Boolean,
         greedy: Boolean,
         detailed: Boolean,
+        warmMode: Int,
         sink: TokenSink,
     ): DoubleArray
 }

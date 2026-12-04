@@ -30,16 +30,19 @@ class FullDeviceTestTest {
             FullDeviceTestStep(1, image, imageCpu, cold, DeviceTestCacheTrial.OPEN),
             FullDeviceTestStep(2, image, imageCpu, warmFirst),
             FullDeviceTestStep(3, image, imageCpu, cold, DeviceTestCacheTrial.REOPEN),
-            FullDeviceTestStep(4, image, imageGpu, cold),
-            FullDeviceTestStep(5, image, imageGpu, warmFirst),
-            FullDeviceTestStep(6, bench, off, cold),
-            FullDeviceTestStep(7, bench, off, warmFirst),
-            FullDeviceTestStep(8, bench, off, warmSecond),
-            FullDeviceTestStep(9, bench, on, cold),
-            FullDeviceTestStep(10, bench, on, warmFirst),
-            FullDeviceTestStep(11, bench, on, warmSecond),
+            FullDeviceTestStep(4, image, imageCpu.copy(warmMode = WarmMode.NO_PREFIX), warmFirst),
+            FullDeviceTestStep(5, image, imageCpu.copy(warmMode = WarmMode.DRAFT), warmFirst),
+            FullDeviceTestStep(6, image, imageCpu.copy(warmMode = WarmMode.DRAFT), warmSecond),
+            FullDeviceTestStep(7, image, imageGpu, cold),
+            FullDeviceTestStep(8, image, imageGpu, warmFirst),
+            FullDeviceTestStep(9, bench, off, cold),
+            FullDeviceTestStep(10, bench, off, warmFirst),
+            FullDeviceTestStep(11, bench, off, warmSecond),
+            FullDeviceTestStep(12, bench, on, cold),
+            FullDeviceTestStep(13, bench, on, warmFirst),
+            FullDeviceTestStep(14, bench, on, warmSecond),
         ), plan)
-        assertEquals(listOf(1, 3, 4, 6, 9), plan.filter { it.reload }.map { it.index })
+        assertEquals(listOf(1, 3, 7, 9, 12), plan.filter { it.reload }.map { it.index })
     }
 
     @Test fun missingPhotoRefusesToStartRatherThanRunningBenchmarkAlone() {
@@ -81,7 +84,7 @@ class FullDeviceTestTest {
         assertEquals(listOf(previous.config), restored)
     }
 
-    @Test fun tsvHasElevenRectangularPrivacySafeRowsIncludingFallback() {
+    @Test fun tsvHasRectangularPrivacySafeRowsIncludingFallback() {
         val fakeOcr = "Synthetic private OCR"
         val fakeTranslation = "Synthetic private translation"
         val fakePath = "content://test/photo.jpg"
@@ -93,9 +96,9 @@ class FullDeviceTestTest {
                     observed = ObservedSettings.read("note=$fakeTranslation file=$fakePath"))
                 3 -> metrics.copy(load = metrics.load.copy(cacheStatus = RepackCacheStatus.HIT,
                     cacheBytes = 1200000000, cacheReadMs = 501.0))
-                4 -> metrics.copy(backend = MeasuredBackend.VULKAN,
+                7 -> metrics.copy(backend = MeasuredBackend.VULKAN,
                     timings = metrics.timings.copy(gpuPrefillWaitMs = 800.0, gpuDecodeWaitMs = 400.0))
-                5 -> metrics.copy(fallback = FallbackReason.from(BackendStatus.Cpu("Unexpected $fakePath $fakeOcr")),
+                8 -> metrics.copy(fallback = FallbackReason.from(BackendStatus.Cpu("Unexpected $fakePath $fakeOcr")),
                     outcome = RunOutcome.ERROR, image = null)
                 else -> metrics
             })
@@ -107,7 +110,7 @@ class FullDeviceTestTest {
         val table = block.lineSequence().filterNot { it.startsWith("#") }.map { it.split('\t') }.toList()
         val headers = table.first()
         val rows = table.drop(1)
-        assertEquals(11, rows.size)
+        assertEquals(14, rows.size)
         assertTrue(rows.all { it.size == headers.size })
         listOf("Step index", "scope", "Requested CPU repack", "CPU extra buffers used", "Mapped MiB", "Repacked MiB",
             "Wall ms", "First token ms (native)", "GPU prefill wait ms", "GPU decode wait ms", "Decode p50 ms",
@@ -120,19 +123,23 @@ class FullDeviceTestTest {
         assertEquals("hit", cell(3, "Repack cache status"))
         assertEquals("1200000000", cell(3, "Repack cache bytes"))
         assertEquals("501.00", cell(3, "Repack cache read ms"))
-        assertEquals("image", cell(5, "scope"))
-        assertEquals("GPU", cell(5, "Requested backend"))
-        assertEquals("CPU", cell(5, "Backend used"))
-        assertEquals("Vulkan failure (details withheld)", cell(5, "Fallback reason"))
-        assertEquals("error", cell(5, "Result"))
-        assertEquals("n/a", cell(5, "Image output lines"))
-        assertEquals("800.00", cell(4, "GPU prefill wait ms"))
-        assertEquals("400.00", cell(4, "GPU decode wait ms"))
-        assertEquals("benchmark", cell(6, "scope"))
-        assertEquals("off", cell(8, "Requested CPU repack"))
-        assertEquals("on", cell(9, "Requested CPU repack"))
-        assertEquals("畫面卡頓（錯過 3 幀）", cell(11, JANK_HEADER))
-        for (index in 6..11) {
+        assertEquals("warm prefix-on draft-off", cell(2, "Trial"))
+        assertEquals("warm prefix-off draft-off", cell(4, "Trial"))
+        assertEquals("warm prefix-on draft-on (experimental) first", cell(5, "Trial"))
+        assertEquals("warm prefix-on draft-on (experimental) repeat", cell(6, "Trial"))
+        assertEquals("image", cell(8, "scope"))
+        assertEquals("GPU", cell(8, "Requested backend"))
+        assertEquals("CPU", cell(8, "Backend used"))
+        assertEquals("Vulkan failure (details withheld)", cell(8, "Fallback reason"))
+        assertEquals("error", cell(8, "Result"))
+        assertEquals("n/a", cell(8, "Image output lines"))
+        assertEquals("800.00", cell(7, "GPU prefill wait ms"))
+        assertEquals("400.00", cell(7, "GPU decode wait ms"))
+        assertEquals("benchmark", cell(9, "scope"))
+        assertEquals("off", cell(11, "Requested CPU repack"))
+        assertEquals("on", cell(12, "Requested CPU repack"))
+        assertEquals("畫面卡頓（錯過 3 幀）", cell(14, JANK_HEADER))
+        for (index in 9..14) {
             assertTrue(cell(index, "Requested settings").startsWith(
                 "decode=3 prefill=4 ubatch=256 affinity=big cores flash=auto mmap=auto pool=resident"))
         }

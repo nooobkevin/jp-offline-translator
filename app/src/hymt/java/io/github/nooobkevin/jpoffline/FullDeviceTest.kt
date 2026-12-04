@@ -3,6 +3,7 @@ package io.github.nooobkevin.jpoffline
 internal const val FULL_DEVICE_TEST_LABEL = "一鍵完整測試"
 internal const val FULL_DEVICE_TEST_NOTES =
     "Image CPU measures model open and re-open with the packed cache kept. Clear the repack cache before timing first open. " +
+        "Warm image rows compare prefix reuse and experimental target-verified drafting (first and repeat). " +
         "Benchmark repack Off first, then On. Reload does not clear Android’s filesystem cache; On-after-Off is not disk-cold."
 
 internal enum class DeviceTestScope(val key: String, val screen: Screen) {
@@ -19,7 +20,12 @@ internal data class FullDeviceTestStep(
     val cacheTrial: DeviceTestCacheTrial? = null,
 ) {
     val reload get() = trial == BenchmarkTrial.COLD
-    val trialLabel get() = cacheTrial?.label ?: if (scope == DeviceTestScope.IMAGE && !reload) "warm 1/1" else trial.label
+    val trialLabel get() = cacheTrial?.label ?: when {
+        scope != DeviceTestScope.IMAGE || reload -> trial.label
+        config.backend != BackendPreference.CPU -> "warm 1/1"
+        config.warmMode == WarmMode.DRAFT -> "warm ${config.warmMode.label} ${if (trial == BenchmarkTrial.WARM_FIRST) "first" else "repeat"}"
+        else -> "warm ${config.warmMode.label}"
+    }
     val label get() = "${scope.screen.label} ${config.backend.name}" +
         (if (config.backend == BackendPreference.CPU) " repack-${if (config.extraCpuBuffers) "on" else "off"}" else "") +
         " $trialLabel"
@@ -39,6 +45,10 @@ internal fun fullDeviceTestPlan(hasPhoto: Boolean, current: RunConfig): List<Ful
         add(FullDeviceTestStep(1, DeviceTestScope.IMAGE, imageCpu, BenchmarkTrial.COLD, DeviceTestCacheTrial.OPEN))
         add(FullDeviceTestStep(2, DeviceTestScope.IMAGE, imageCpu, BenchmarkTrial.WARM_FIRST))
         add(FullDeviceTestStep(3, DeviceTestScope.IMAGE, imageCpu, BenchmarkTrial.COLD, DeviceTestCacheTrial.REOPEN))
+        add(FullDeviceTestStep(size + 1, DeviceTestScope.IMAGE, imageCpu.copy(warmMode = WarmMode.NO_PREFIX), BenchmarkTrial.WARM_FIRST))
+        val draft = imageCpu.copy(warmMode = WarmMode.DRAFT)
+        add(FullDeviceTestStep(size + 1, DeviceTestScope.IMAGE, draft, BenchmarkTrial.WARM_FIRST))
+        add(FullDeviceTestStep(size + 1, DeviceTestScope.IMAGE, draft, BenchmarkTrial.WARM_SECOND))
         addSeries(DeviceTestScope.IMAGE, RunConfig(BackendPreference.GPU), 2)
         addSeries(DeviceTestScope.BENCHMARK, RunConfig(BackendPreference.CPU, 3, benchmarkCpu), 3)
         addSeries(DeviceTestScope.BENCHMARK, RunConfig(BackendPreference.CPU, 3, benchmarkCpu.copy(extraBuffers = true)), 3)

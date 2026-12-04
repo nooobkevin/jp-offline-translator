@@ -37,6 +37,8 @@ class Inference {
     std::string cached_prefix;
     std::vector<llama_token> prefix_tokens;
     bool prefix_ready = false;
+    std::vector<llama_token> previous_input;
+    std::vector<llama_token> previous_output;
     std::string path;
     double load_ms = 0;
     LoadStages load_stages;
@@ -100,6 +102,7 @@ class Inference {
 
 public:
     enum class Sampling { Automatic, Greedy, Card };
+    enum class WarmMode { Default, NoPrefix, Draft };
 
     struct Stats {
         double load_ms;
@@ -117,6 +120,8 @@ public:
         double gpu_prefill_wait_ms;
         double gpu_decode_wait_ms;
         std::vector<double> decode_samples;
+        int draft_proposed;
+        int draft_accepted;
     };
 
     void cancel() { cancelled.store(true); }
@@ -145,6 +150,8 @@ public:
         cached_prefix.clear();
         prefix_tokens.clear();
         prefix_ready = false;
+        previous_input.clear();
+        previous_output.clear();
         model.reset();
         const auto start = Clock::now();
         auto params = llama_model_default_params();
@@ -194,7 +201,8 @@ public:
     Stats translate(const std::string &prompt, int threads, Sink emit,
                     int max_output = 1024, const std::string &shared_prefix = {},
                     Sampling sampling = Sampling::Automatic, uint32_t seed = LLAMA_DEFAULT_SEED,
-                    CpuTuning tuning = {}, bool detailed = false, std::vector<llama_token> *trace_tokens = nullptr) {
+                    CpuTuning tuning = {}, bool detailed = false, std::vector<llama_token> *trace_tokens = nullptr,
+                    WarmMode warm_mode = WarmMode::Default) {
         const auto started = Clock::now();
         check_cancelled();
         if (!model) throw std::runtime_error("No model is loaded.");
@@ -229,6 +237,8 @@ public:
             context.reset();
             if (replace_pool) pool.reset();
             prefix_ready = false;
+            previous_input.clear();
+            previous_output.clear();
             try {
                 context = make_context(size, threads, batch_threads, ubatch, tuning.flash_auto);
             } catch (const std::runtime_error &) {
@@ -256,7 +266,7 @@ public:
             " flash=" + (flash_used < 0 ? "unreported" : flash_used ? "on" : "off") +
             " mmap=requested kv=f16 n_ctx=" + std::to_string(llama_n_ctx(context.get()));
         const auto memory = llama_get_memory(context.get());
-        const auto reuse = prefix_ready && !shared_prefix.empty() &&
+        const auto reuse = warm_mode != WarmMode::NoPrefix && prefix_ready && !shared_prefix.empty() &&
             llama_memory_seq_rm(memory, 0, prefix_tokens.size(), -1) ? prefix_tokens.size() : 0;
         prefix_ready = false;
         if (reuse == 0) llama_memory_clear(memory, false);
@@ -264,7 +274,13 @@ public:
         std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(
             llama_sampler_chain_init(llama_sampler_chain_default_params()), llama_sampler_free);
         llama_sampler_chain_add(sampler.get(), llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, 1.05f, 0, 0));
-        if (sampling == Sampling::Card || (sampling == Sampling::Automatic && shared_prefix.empty())) {
+        const bool stochastic = sampling == Sampling::Card || (sampling == Sampling::Automatic && shared_prefix.empty());
+        const bool drafting = !gpu && !stochastic && warm_mode == WarmMode::Draft && !shared_prefix.empty();
+        if (!drafting) {
+            previous_input.clear();
+            previous_output.clear();
+        }
+        if (stochastic) {
             llama_sampler_chain_add(sampler.get(), llama_sampler_init_top_k(20));
             llama_sampler_chain_add(sampler.get(), llama_sampler_init_top_p(0.6f, 1));
             llama_sampler_chain_add(sampler.get(), llama_sampler_init_temp(0.7f));
@@ -304,12 +320,23 @@ public:
         std::vector<double> decode_samples;
         if (detailed) decode_samples.reserve(budget);
         std::vector<char> piece(256);
-        for (int step = 0; step < budget; ++step) {
-            check_cancelled();
+        std::vector<llama_token> generated;
+        const bool repeat = drafting && previous_input == input;
+        bool matching = repeat;
+        int proposed = 0;
+        int accepted = 0;
+        auto sample = [&](int index) {
             const auto sampling_start = detailed ? Clock::now() : started;
-            auto token = llama_sampler_sample(sampler.get(), context.get(), -1);
+            const auto token = llama_sampler_sample(sampler.get(), context.get(), index);
             if (detailed) sampling_ms += elapsed(sampling_start);
-            if (llama_vocab_is_eog(vocab, token)) break;
+            return token;
+        };
+        auto publish = [&](llama_token token) {
+            if (drafting) {
+                matching = matching && generated.size() < previous_output.size() &&
+                    previous_output[generated.size()] == token;
+                generated.push_back(token);
+            }
             if (trace_tokens) trace_tokens->push_back(token);
             int size = llama_token_to_piece(vocab, token, piece.data(), piece.size(), 0, false);
             if (size < 0) {
@@ -320,8 +347,37 @@ public:
                 if (first_token_ms < 0) first_token_ms = elapsed(started);
                 emit(piece.data(), size);
             }
+        };
+        llama_token pending = LLAMA_TOKEN_NULL;
+        while (decoded < budget) {
+            check_cancelled();
+            const auto token = pending == LLAMA_TOKEN_NULL ? sample(-1) : std::exchange(pending, LLAMA_TOKEN_NULL);
+            if (llama_vocab_is_eog(vocab, token)) break;
+            publish(token);
+            const auto position = input.size() + decoded;
+            auto draft = input.end();
+            auto draft_end = input.end();
+            if (drafting && budget - decoded > 2) {
+                if (matching && generated.size() < previous_output.size()) {
+                    draft = previous_output.begin() + generated.size();
+                    draft_end = previous_output.end();
+                } else if (generated.size() >= 2) {
+                    const auto previous = generated[generated.size() - 2];
+                    for (auto cursor = input.begin() + reuse; cursor + 2 < input.end(); ++cursor) {
+                        if (*cursor == previous && cursor[1] == token) {
+                            draft = cursor + 2;
+                            draft_end = input.end() - 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            const int count = std::min({static_cast<int>(draft_end - draft), 8, budget - decoded - 1});
             llama_batch_ext_clear(batch.get());
-            add_token(token, input.size() + step, true);
+            add_token(token, position, true);
+            for (int index = 0; index < count; ++index) {
+                add_token(draft[index], position + index + 1, true);
+            }
             const auto decode_start = Clock::now();
             const int result = llama_process(context.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
             const auto decode_submit = detailed && gpu ? Clock::now() : decode_start;
@@ -333,14 +389,33 @@ public:
             if (result != 0) throw std::runtime_error("Token decoding failed.");
             if (detailed) decode_samples.push_back(step_ms);
             ++decoded;
+            proposed += count;
+            for (int index = 0; index < count; ++index) {
+                check_cancelled();
+                const auto verified = sample(index);
+                if (verified != draft[index]) {
+                    if (!llama_memory_seq_rm(memory, 0, position + index + 1, -1)) {
+                        throw std::runtime_error("Could not discard unverified translation tokens.");
+                    }
+                    pending = verified;
+                    break;
+                }
+                publish(verified);
+                ++decoded;
+                ++accepted;
+            }
             if (gpu) std::this_thread::yield();
         }
+        if (drafting) {
+            previous_input = std::move(input);
+            previous_output = std::move(generated);
+        }
         prefix_ready = true;
-        const auto prefilled = input.size() - reuse;
+        const auto prefilled = text.size() + prefix_tokens.size() - reuse;
         const auto setup_ms = std::exchange(context_ms, 0.0);
         return {load_ms, prefilled && prefill_ms > 0 ? prefilled * 1000.0 / prefill_ms : 0.0,
                 decoded && decode_ms > 0 ? decoded * 1000.0 / decode_ms : 0.0, decoded == budget,
                 prefilled, decoded, prefill_ms, decode_ms, reuse, setup_ms, first_token_ms,
-                sampling_ms, gpu_prefill_wait_ms, gpu_decode_wait_ms, std::move(decode_samples)};
+                sampling_ms, gpu_prefill_wait_ms, gpu_decode_wait_ms, std::move(decode_samples), proposed, accepted};
     }
 };
