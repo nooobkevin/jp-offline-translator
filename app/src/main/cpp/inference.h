@@ -32,6 +32,7 @@ class Inference {
     bool requested_flash_auto = true;
     int flash_used = -1;
     bool gpu = false;
+    bool extra_cpu_buffers_used = true;
     std::string cached_prefix;
     std::vector<llama_token> prefix_tokens;
     bool prefix_ready = false;
@@ -122,6 +123,7 @@ public:
     const std::string &cpu_settings() const { return cpu_report; }
     const LoadStages &load_profile() const { return load_stages; }
     double model_load_ms() const { return load_ms; }
+    const char *cpu_extra_buffers() const { return gpu ? "n/a" : extra_cpu_buffers_used ? "on" : "off"; }
 
     bool prompt_fits(const std::string &prompt, const std::string &prefix, int cap) const {
         check_cancelled();
@@ -164,6 +166,7 @@ public:
             check_cancelled();
             if (!model) throw std::runtime_error("Could not load GGUF. Check the file and available memory.");
             gpu = device != nullptr;
+            extra_cpu_buffers_used = extra_cpu_buffers;
             if (gpu) context = make_context(base_context_size, threads, threads, 256, true);
             check_cancelled();
         } catch (...) {

@@ -25,6 +25,19 @@ class ImageBatchTest {
     }
 
     @Test
+    fun latinRowCopiesItsTrailingAmountWithoutAnInferenceRequest() {
+        val row = "Sample item　￥1,280"
+        val plan = imageBatchPlan(listOf(line(row, 0)), null)
+        val retained = mutableListOf<String>()
+        val result = runImageBatches(plan, Language.SimplifiedChinese, {}, { _, _ ->
+            error("A Latin-only receipt row should not need inference")
+        }) { _, output -> retained += output }
+        assertEquals(listOf(row), retained)
+        assertEquals("　￥1,280", imageTrailingAmount(retained.single()))
+        assertEquals(0, result.initialRequests)
+    }
+
+    @Test
     fun parsesUtf8StreamAndPublishesEveryValidRowAtBatchEnd() {
         val entries = mutableListOf<Pair<Int, String>>()
         val reader = ImageBatchReader(listOf("領収書", "商品 10点")) { index, text -> entries += index to text }
@@ -211,6 +224,36 @@ class ImageBatchTest {
         val visible = fit.visibleRect(viewport, ImagePoint(0f, -50f))
         assertEquals(ImageRect(25f, 50f, 75f, 100f), visible)
         assertEquals(listOf(1, 0), visibleFirst(listOf(line("上", 10), line("下", 60)), visible))
+    }
+
+    @Test
+    fun customTermsAndRepeatedUnknownKatakanaUseTerminologyTemplateAndStayConsistent() {
+        val custom = imageTerminology(
+            "zh-Hans\tアルパインロッジ\tAlpine Lodge\nzh-Hans\tbad\t123\nzh-Hant\t無視\tIgnored",
+            Language.SimplifiedChinese,
+        )
+        val lines = listOf("アルパインロッジのご案内", "アルパインロッジの温泉", "フラワーステーション東口", "フラワーステーション西口")
+            .mapIndexed { index, text -> line(text, index * 20) }
+        val prompts = mutableListOf<ImagePrompt>()
+        val outputs = sortedMapOf<Int, String>()
+        val replies = listOf(
+            "1. Alpine Lodge指南\n2. 阿尔派温泉\n3. フラワーステーション东口\n4. フラワーステーション西口",
+            "Alpine Lodge的温泉",
+        )
+        val result = runImageBatches(imageBatchPlan(lines, null), Language.SimplifiedChinese, {}, { prompt, sink ->
+            val reply = replies[prompts.size]
+            prompts += prompt
+            sink(reply.encodeToByteArray())
+            false
+        }, customTerms = custom) { index, value -> outputs[index] = value }
+        assertEquals(listOf("Alpine Lodge"), custom.map(GlossaryMatch::translation))
+        assertEquals("参考下面的翻译：\n", prompts.first().prefix)
+        assertTrue(prompts.first().body.contains("アルパインロッジ 翻译成 Alpine Lodge"))
+        assertTrue(prompts.first().body.contains("フラワーステーション 翻译成 フラワーステーション"))
+        assertEquals(listOf("Alpine Lodge指南", "Alpine Lodge的温泉",
+            "フラワーステーション东口", "フラワーステーション西口"), outputs.values.toList())
+        assertEquals(1, result.fallbackRequests)
+        assertEquals(0, result.keptOriginal)
     }
 
     private fun line(text: String, top: Int) =

@@ -268,6 +268,11 @@ private fun TranslatorScreen(translator: TranslatorModel) {
                         label = { Text("Prefer 4 big cores when available") }, enabled = !state.busy)
                     FilterChip(cpu.flashAuto, { translator.tuneCpu { it.copy(flashAuto = !it.flashAuto) } },
                         label = { Text("Flash Attention: ${if (cpu.flashAuto) "Auto" else "Off"}") }, enabled = !state.busy)
+                    FilterChip(cpu.extraBuffers, { translator.tuneCpu { it.copy(extraBuffers = !it.extraBuffers) } },
+                        label = { Text("CPU weight repack: ${if (cpu.extraBuffers) "On" else "Off"}") },
+                        enabled = !state.busy && state.backendPreference == BackendPreference.CPU)
+                    Text("Turning this off reloads the CPU model on the next run and may slow translation.",
+                        style = MaterialTheme.typography.bodySmall)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = { translator.benchmark() }, enabled = state.model != null && !state.busy) {
                             Text("Run benchmark")

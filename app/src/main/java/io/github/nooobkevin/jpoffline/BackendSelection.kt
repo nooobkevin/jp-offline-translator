@@ -23,12 +23,16 @@ internal fun saveBackendPreference(preferences: BackendPreferences, preference: 
     preferences.update(BACKEND_PREF_V2, preference.name, LEGACY_BACKEND_PREF)
 
 internal sealed interface BackendStatus {
-    data class Cpu(val fallbackReason: String? = null) : BackendStatus
+    data class Cpu(val fallbackReason: String? = null, val extraBuffers: Boolean = true) : BackendStatus
     data class Vulkan(val deviceName: String) : BackendStatus
 
     fun format(arm64: Boolean): String = when (this) {
         is Cpu -> {
-            val cpu = if (arm64) "CPU / KleidiAI (armv8.6-A, i8mm/dotprod)" else "CPU (x86_64)"
+            val cpu = when {
+                !extraBuffers -> "CPU (plain weight buffers)"
+                arm64 -> "CPU / KleidiAI (armv8.6-A, i8mm/dotprod)"
+                else -> "CPU (x86_64)"
+            }
             if (fallbackReason == null) cpu else "$cpu (Vulkan unavailable: $fallbackReason)"
         }
         is Vulkan -> "GPU / Vulkan ($deviceName)"
@@ -36,10 +40,15 @@ internal sealed interface BackendStatus {
 }
 
 internal class BackendSelection {
-    private data class Loaded(val path: String, val preference: BackendPreference, val status: BackendStatus)
+    private data class Loaded(
+        val path: String, val preference: BackendPreference, val status: BackendStatus, val extraBuffers: Boolean,
+    )
     private var loaded: Loaded? = null
     private var firstVulkanDecode = false
     val actual get() = loaded?.status
+
+    fun isResident(path: String, preference: BackendPreference, extraBuffers: Boolean): Boolean =
+        loaded?.let { it.path == path && it.preference == preference && it.extraBuffers == extraBuffers } == true
 
     fun clear() {
         loaded = null
@@ -53,23 +62,24 @@ internal class BackendSelection {
         isCancelled: () -> Boolean,
         loadCpu: () -> Unit,
         loadVulkan: () -> String,
+        extraBuffers: Boolean = true,
     ): BackendStatus {
-        loaded?.let { if (!reload && it.path == path && it.preference == preference) return it.status }
+        if (!reload && isResident(path, preference, extraBuffers)) return checkNotNull(actual)
         clear()
         val status = when (preference) {
             BackendPreference.CPU -> {
                 loadCpu()
-                BackendStatus.Cpu()
+                BackendStatus.Cpu(extraBuffers = extraBuffers)
             }
             BackendPreference.GPU -> try {
                 BackendStatus.Vulkan(loadVulkan())
             } catch (failure: IllegalStateException) {
                 if (isCancelled()) throw failure
                 loadCpu()
-                BackendStatus.Cpu(failure.message?.takeIf { it.isNotBlank() } ?: "Initialization failed")
+                BackendStatus.Cpu(failure.message?.takeIf { it.isNotBlank() } ?: "Initialization failed", extraBuffers)
             }
         }
-        loaded = Loaded(path, preference, status)
+        loaded = Loaded(path, preference, status, extraBuffers)
         firstVulkanDecode = status is BackendStatus.Vulkan
         return status
     }
@@ -93,7 +103,8 @@ internal class BackendSelection {
             unload()
             if (isCancelled()) throw failure
             loadCpu(current.path)
-            val status = BackendStatus.Cpu(failure.message?.takeIf { it.isNotBlank() } ?: "First decode failed")
+            val status = BackendStatus.Cpu(failure.message?.takeIf { it.isNotBlank() } ?: "First decode failed",
+                current.extraBuffers)
             loaded = current.copy(status = status)
             onCpuFallback(status)
             if (isCancelled()) throw failure

@@ -31,6 +31,7 @@ internal data class CpuTuning(
     val residentPool: Boolean = true,
     val bigCores: Boolean = false,
     val flashAuto: Boolean = true,
+    val extraBuffers: Boolean = true,
 )
 
 internal object ResidentInference {
@@ -107,17 +108,22 @@ internal class NativeEngine {
 
     fun isCancelled(): Boolean = cancelled
 
-    fun load(path: String, preference: BackendPreference, threads: Int): BackendStatus =
+    fun isResident(path: String, config: RunConfig) =
+        backend.isResident(path, config.backend, config.extraCpuBuffers)
+
+    fun load(path: String, config: RunConfig): BackendStatus =
         backend.load(
-            path, preference, false, ::isCancelled,
-            loadCpu = { loadCpu(path, threads) },
+            path, config.backend, false, ::isCancelled,
+            loadCpu = { loadCpu(path, config.threads, config.extraCpuBuffers) },
             loadVulkan = {
-                load(start(), path.encodeToByteArray(), true, threads).decodeToString().also { completedLoads++ }
+                load(start(), path.encodeToByteArray(), true, config.threads, true).decodeToString()
+                    .also { completedLoads++ }
             },
+            extraBuffers = config.extraCpuBuffers,
         )
 
-    private fun loadCpu(path: String, threads: Int) {
-        load(start(), path.encodeToByteArray(), false, threads)
+    private fun loadCpu(path: String, threads: Int, extraBuffers: Boolean = true) {
+        load(start(), path.encodeToByteArray(), false, threads, extraBuffers)
         completedLoads++
     }
 
@@ -170,7 +176,7 @@ internal class NativeEngine {
     private external fun nativeSettings(handle: Long): String
     private external fun nativeLoadProfile(handle: Long): String
     private external fun nativePromptFits(handle: Long, body: ByteArray, prefix: ByteArray, cap: Int): Boolean
-    private external fun load(handle: Long, path: ByteArray, gpu: Boolean, threads: Int): ByteArray
+    private external fun load(handle: Long, path: ByteArray, gpu: Boolean, threads: Int, extraBuffers: Boolean): ByteArray
     private external fun translate(
         handle: Long,
         prompt: ByteArray,

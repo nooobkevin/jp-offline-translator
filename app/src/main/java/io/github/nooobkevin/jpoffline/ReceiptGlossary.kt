@@ -1,6 +1,8 @@
 package io.github.nooobkevin.jpoffline
 
-internal data class GlossaryMatch(val source: String, val translation: String, val receiptLabel: Boolean)
+internal data class GlossaryMatch(
+    val source: String, val translation: String, val receiptLabel: Boolean, val required: Boolean = false,
+)
 
 private data class ReceiptTerm(
     val source: String,
@@ -37,10 +39,44 @@ private val receiptTerms = listOf(
     ReceiptTerm("ヒロインメイク", "Heroine Make", "Heroine Make", "Heroine Make"),
     ReceiptTerm("メラノCC", "Melano CC", "Melano CC", "Melano CC"),
     ReceiptTerm("マツモトキヨシ", "Matsumoto Kiyoshi", "松本清", "松本清"),
+    ReceiptTerm("カボス", "kabosu", "卡布苏", "卡布蘇"),
 )
 
 internal fun glossaryMatches(sources: List<String>, target: Language): List<GlossaryMatch> =
     receiptTerms.filter { term -> sources.any { it.contains(term.source) } }.map { it.forLanguage(target) }
+
+private val katakanaName = Regex("""[\p{IsKatakana}ー]{7,}(?:・[\p{IsKatakana}ー]+)*""")
+
+internal fun imageTerminology(content: String, target: Language): List<GlossaryMatch> {
+    val locale = when (target) {
+        Language.English -> "en"
+        Language.SimplifiedChinese -> "zh-Hans"
+        Language.TraditionalChinese -> "zh-Hant"
+        Language.Japanese -> "ja"
+    }
+    return content.lineSequence().mapNotNull { line ->
+        val columns = line.split('\t', limit = 3)
+        if (columns.size != 3 || columns[0] != locale) return@mapNotNull null
+        val source = columns[1].trim()
+        val translation = columns[2].trim()
+        if (source.length !in 2..80 || translation.length !in 1..96 ||
+            (source + translation).any(Char::isISOControl) || numberGroups(source) != numberGroups(translation)
+        ) return@mapNotNull null
+        GlossaryMatch(source, translation, false, required = true)
+    }.distinctBy(GlossaryMatch::source).take(24).toList().sortedByDescending { it.source.length }
+}
+
+internal fun pageGlossary(sources: List<String>, target: Language, custom: List<GlossaryMatch>): List<GlossaryMatch> {
+    if (target == Language.Japanese) return emptyList()
+    val known = (custom.filter { term -> sources.any { term.source in it } } + glossaryMatches(sources, target))
+        .distinctBy(GlossaryMatch::source)
+    val candidates = sources.flatMap { text -> katakanaName.findAll(text).map { it.value }.distinct().toList() }
+        .groupingBy { it }.eachCount()
+    val preserved = candidates.asSequence()
+        .filter { (text, count) -> (count > 1 || text in sources) && known.none { it.source in text || text in it.source } }
+        .take(8).map { (text, _) -> GlossaryMatch(text, text, false, required = true) }.toList()
+    return known + preserved
+}
 
 internal fun terminologyBlock(matches: List<GlossaryMatch>, target: Language): String {
     if (matches.isEmpty()) return ""

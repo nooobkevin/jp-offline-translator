@@ -14,12 +14,14 @@ internal data class RunConfig(
     val cpu: CpuTuning? = null,
 ) {
     val tuning get() = cpu ?: CpuTuning(batchThreads = threads, residentPool = false)
+    val extraCpuBuffers get() = backend != BackendPreference.CPU || tuning.extraBuffers
 
     fun settings() = with(tuning) {
         "decode=$threads prefill=$batchThreads ubatch=$microbatch " +
             "affinity=${if (cpu == null) "n/a" else if (bigCores) "big cores" else "system"} " +
             "flash=${if (flashAuto) "auto" else "off"} mmap=auto " +
-            "pool=${if (cpu == null) "n/a" else if (residentPool) "resident" else "default"} kv=f16"
+            "pool=${if (cpu == null) "n/a" else if (residentPool) "resident" else "default"} kv=f16 " +
+            "extra_buffers=${if (backend != BackendPreference.CPU) "n/a" else if (extraBuffers) "on" else "off"}"
     }
 }
 
@@ -96,19 +98,21 @@ internal data class LoadMetrics(
     val mode: String? = null,
     val mappedMiB: Double? = null,
     val repackedMiB: Double? = null,
+    val extraBuffers: String? = null,
 ) {
     companion object {
         private val layout = Regex(
             """Model load: (\d+\.\d+) ms\nOpen \+ metadata: (-?\d+\.\d+) ms\nMapping \+ buffer setup: (-?\d+\.\d+) ms\n""" +
                 """Weight load \+ repack: (-?\d+\.\d+) ms\nLoad mode: (auto|none|mmap|mlock|mmap\+mlock|dio|unknown); """ +
-                """mapped (\d+\.\d+) MiB; repacked (\d+\.\d+) MiB\nWarmup: (\d+) ms \(disabled\)""",
+                """mapped (\d+\.\d+) MiB; repacked (\d+\.\d+) MiB\nWarmup: (\d+) ms \(disabled\)""" +
+                """(?:\nCPU extra buffers: (on|off|n/a))?""",
         )
 
         fun read(profile: String, loadedDuringRun: Boolean): LoadMetrics {
             val fields = layout.matchEntire(profile)?.groupValues ?: return LoadMetrics()
             fun number(index: Int) = fields[index].toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 }
             return LoadMetrics(number(1).takeIf { loadedDuringRun }, number(2), number(3), number(4),
-                number(8), fields[5], number(6), number(7))
+                number(8), fields[5], number(6), number(7), fields[9].ifEmpty { null })
         }
     }
 }
@@ -116,6 +120,7 @@ internal data class LoadMetrics(
 internal class ObservedSettings private constructor(private val fields: List<String>) {
     fun label(load: LoadMetrics): String = (fields + listOf(
         "mmap=${load.mode ?: "n/a"}", "mapped_MiB=${decimal(load.mappedMiB)}", "repacked_MiB=${decimal(load.repackedMiB)}",
+        "extra_buffers=${load.extraBuffers ?: "n/a"}",
     )).joinToString(" ")
 
     companion object {

@@ -101,6 +101,8 @@ fun main(args: Array<String>) {
                     var decode = 0
                     var cached = 0
                     val target = Language.SimplifiedChinese
+                    val custom = System.getenv("JP_IMAGE_TERMS")?.let(::File)?.takeIf { it.isFile && it.length() <= 8192 }
+                        ?.readText()?.let { imageTerminology(it, target) }.orEmpty()
                     val results = runImageBatches(plan, target, {}, translate = { prompt, sink ->
                         val (stats, text) = engine.translate(prompt)
                         prefill += stats[0]
@@ -108,25 +110,30 @@ fun main(args: Array<String>) {
                         cached += stats[2]
                         sink(text)
                         stats[3] != 0
-                    }, mode = variant, fits = engine::fits) { row, value -> translations[row] = value }
+                    }, mode = variant, fits = engine::fits, customTerms = custom) { row, value -> translations[row] = value }
                     val elapsed = (System.nanoTime() - start) / 1e9
                     val warm = prefill / 160.5 + decode / 18.24
                     val unchanged = plan.parts.keys.count { plan.originals[it] == translations[it] }
+                    val terms = pageGlossary(plan.parts.keys.map(plan.originals::getValue), target, custom)
                     val matches = plan.parts.keys.flatMap { row ->
-                        glossaryMatches(listOf(plan.originals.getValue(row)), target)
+                        terms.filter { it.source in plan.originals.getValue(row) }
                             .map { it to translations[row].orEmpty() }
                     }
                     val hits = matches.count { (match, translation) -> translation.contains(match.translation, ignoreCase = true) }
                     val missing = plan.originals.keys.filter { translations[it].isNullOrBlank() }
                         .sumOf { lines[it].sourceRows }
-                    val amounts = plan.amounts.count { (row, value) -> translations[row]?.endsWith(value) == true }
+                    val retainedAmounts = plan.amounts + plan.untouched.mapNotNull { (row, source) ->
+                        imageTrailingAmount(source)?.takeIf { source.removeSuffix(it).any(Char::isLetter) }
+                            ?.let { row to it }
+                    }
+                    val amounts = retainedAmounts.count { (row, value) -> translations[row]?.endsWith(value) == true }
                     metrics.println(listOf(sample.id, variant, sampler, seed, rawLines.size, plan.parts.size,
                         plan.copies.size, results.initialRequests, prefill, decode, cached,
                         results.initialRequests + results.fallbackRequests, results.fallbackRequests, results.fallbackRows,
                         results.keptOriginal, unchanged, hits, matches.size,
                         (elapsed + if (index == 0) engine.loadMs / 1000 else 0.0).seconds(),
                         if (index == 0) engine.loadMs else 0.0, (6.31 + warm).seconds(), warm.seconds(),
-                        missing, amounts, plan.amounts.size, size != null, lines.sumOf(OcrLine::sourceRows),
+                        missing, amounts, retainedAmounts.size, size != null, lines.sumOf(OcrLine::sourceRows),
                         lines.size).joinToString("\t"))
                     metrics.flush()
                     if (sample.synthetic) {

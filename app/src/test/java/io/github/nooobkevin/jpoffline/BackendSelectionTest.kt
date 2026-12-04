@@ -6,6 +6,19 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class BackendSelectionTest {
+    @Test fun changingCpuExtraBuffersTriggersReload() {
+        val selection = BackendSelection()
+        var loads = 0
+        fun load(extraBuffers: Boolean) = selection.load("model", BackendPreference.CPU, false, { false },
+            { loads++ }, { error("Unexpected Vulkan probe") }, extraBuffers = extraBuffers)
+        load(true)
+        load(true)
+        val plain = load(false)
+        assertEquals(2, loads)
+        assertEquals(BackendStatus.Cpu(extraBuffers = false), plain)
+        assertEquals("CPU (plain weight buffers)", plain.format(arm64 = true))
+    }
+
     @Test fun cpuNeverProbesVulkan() {
         var cpuLoads = 0
         val actual = BackendSelection().load(

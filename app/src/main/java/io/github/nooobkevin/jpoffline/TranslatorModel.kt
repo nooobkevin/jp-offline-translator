@@ -157,6 +157,25 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         File(app.filesDir, MODEL_NAME).takeIf(File::isFile)
             ?: app.getExternalFilesDir(null)?.resolve(MODEL_NAME)?.takeIf(File::isFile)
 
+    private fun imageTerms(target: Language): List<GlossaryMatch> {
+        val name = "image-terms.tsv"
+        val file = File(app.filesDir, name).takeIf(File::isFile)
+            ?: app.getExternalFilesDir(null)?.resolve(name)?.takeIf(File::isFile)
+            ?: return emptyList()
+        return runCatching {
+            file.bufferedReader().use { reader ->
+                val chars = CharArray(8193)
+                var used = 0
+                while (used < chars.size) {
+                    val count = reader.read(chars, used, chars.size - used)
+                    if (count < 0) break
+                    used += count
+                }
+                if (used == chars.size) emptyList() else imageTerminology(String(chars, 0, used), target)
+            }
+        }.getOrDefault(emptyList())
+    }
+
     fun refresh() = run("Checking for GGUF…") {
         val file = modelFile()
         update { it.copy(model = file?.name, actualBackend = engine.actualBackend?.format(arm64), status = "") }
@@ -365,6 +384,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         }
         val result = runImageBatches(
             plan, target, ::checkCancelled,
+            customTerms = imageTerms(target),
             fits = { prompt -> ensureLoaded(); engine.promptFits(prompt) },
             translate = { prompt, sink ->
                 ensureLoaded()
@@ -489,7 +509,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         val power = if (detailed) app.getSystemService(PowerManager::class.java) else null
         val thermalBefore = runCatching { power?.currentThermalStatus }.getOrNull()
         val loadsBefore = engine.completedLoads
-        val resident = !reload && engine.actualBackend != null
+        val resident = !reload && (collector == null || modelFile()?.let { engine.isResident(it.absolutePath, config) } == true)
         val start = SystemClock.elapsedRealtimeNanos()
         frames.begin(System.nanoTime())
         val frameResult: TranslationFrameResult
@@ -547,7 +567,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
     private fun load(config: RunConfig = mutable.value.runConfig): BackendStatus {
         val file = checkNotNull(modelFile()) { "No GGUF found. Import the model or use adb push." }
         return try {
-            engine.load(file.absolutePath, config.backend, config.threads)
+            engine.load(file.absolutePath, config)
         } finally {
             update { it.copy(actualBackend = engine.actualBackend?.format(arm64)) }
         }

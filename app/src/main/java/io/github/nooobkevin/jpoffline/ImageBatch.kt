@@ -17,6 +17,8 @@ private val numberedRowPrefix = Regex("""\d{1,3}(?:[.、:．： \t].*)?""")
 private val whitespace = Regex("\\s+")
 private val spelledJapaneseNumber = Regex("[〇零一二三四五六七八九十百千万億兆]")
 
+internal fun imageTrailingAmount(text: String): String? = detachedAmount.find(text)?.value
+
 private fun preservesNumbers(source: String, output: String): Boolean {
     val expected = numberGroups(source)
     return expected == numberGroups(output) || (expected.isEmpty() && spelledJapaneseNumber.containsMatchIn(source))
@@ -68,9 +70,9 @@ internal fun imageBatchPlan(lines: List<OcrLine>, viewport: ImageRect?): ImageBa
             untouched[index] = text
             continue
         }
-        val amount = detachedAmount.find(text)
-        if (amount != null) amounts[index] = amount.value
-        val chunks = translationChunks(text.removeSuffix(amount?.value.orEmpty()))
+        val amount = imageTrailingAmount(text)
+        if (amount != null) amounts[index] = amount
+        val chunks = translationChunks(text.removeSuffix(amount.orEmpty()))
             .map { it.replace(whitespace, " ") }
         parts[index] = chunks.size
         chunks.forEachIndexed { part, chunk -> copies.getOrPut(chunk, ::mutableListOf).add(ImageSegment(index, part)) }
@@ -167,6 +169,15 @@ private fun batchPrompt(
     val numbered = if (zh != null) "保留所有行号，逐行翻译，不要合并或添加行。" else
         "Keep all line numbers. Translate each line without adding or merging lines."
     val brand = if (zh != null) "未知的品牌名请保留原文。" else "Keep unknown brand names as written."
+    val preserveDelimiter = if (mode != ImagePromptMode.Delimiters) "" else if (zh != null) {
+        "每行之间的分隔符 | 必须原样保留。\n"
+    } else "Preserve every | separator between the numbered rows.\n"
+    if (glossary.any(GlossaryMatch::required)) {
+        val prefix = terminology.substringBefore('\n') + "\n"
+        val request = TranslationRequest(input, target)
+        return ImagePrompt(prefix,
+            terminology.removePrefix(prefix) + "$numbered $brand\n$preserveDelimiter" + request.prompt(input), cap)
+    }
     val background = if (zh != null) {
         (if (receipt) listOf("收据。") else emptyList()) + neighbours
     } else {
@@ -185,14 +196,11 @@ private fun batchPrompt(
                 "Please translate the following text into ${target.label}, taking the provided background information into consideration."
             val source = if (zh != null) "【待翻译文本】" else "[Source Text]"
             val description = if (zh != null) "相邻编号行来自同一张图片。" else "Adjacent numbered lines come from the same image."
-            val keep = if (mode != ImagePromptMode.Delimiters) "" else if (zh != null) {
-                "每行之间的分隔符 | 必须原样保留。\n"
-            } else "Preserve every | separator between the numbered rows.\n"
             val retryGuidance = if (!retry) "" else if (zh != null) {
                 "只翻译下面列出的行，保留原有数字，不要补全残缺内容。\n"
             } else "Translate only the listed rows. Keep the original digits and do not fill in missing text.\n"
             ImagePrompt(prefix, (background + description).joinToString("\n", postfix = "\n") +
-                "$numbered $brand\n$keep$retryGuidance$terminology\n$task\n\n$source\n$input", cap)
+                "$numbered $brand\n$preserveDelimiter$retryGuidance$terminology\n$task\n\n$source\n$input", cap)
         }
     }
 }
@@ -204,12 +212,29 @@ internal fun runImageBatches(
     translate: (ImagePrompt, (ByteArray) -> Unit) -> Boolean,
     mode: ImagePromptMode = defaultImagePromptMode,
     fits: (ImagePrompt) -> Boolean = { true },
+    customTerms: List<GlossaryMatch> = emptyList(),
     publish: (Int, String) -> Unit,
 ): ImageBatchResult {
     val receipt = plan.amounts.isNotEmpty() || plan.originals.values.any { it == "領収書" || it == "レシート" }
+    val glossary = pageGlossary(plan.parts.keys.map(plan.originals::getValue), target, customTerms)
+    fun matches(rows: List<String>) = glossary.filter { term -> rows.any { term.source in it } }
+    fun exact(source: String) = glossary.firstOrNull { it.required && it.source == source }?.translation
+        ?: exactGlossaryTranslation(source, target, receipt)
+    val replacements = glossary.filter { it.required && it.source != it.translation }
+        .associate { it.source to it.translation }
+    val termPattern = replacements.keys.takeIf { it.isNotEmpty() }?.let { keys ->
+        Regex(keys.sortedByDescending(String::length).joinToString("|", transform = Regex::escape))
+    }
+    fun applyTerms(source: String, output: String): String = termPattern?.replace(output) { match ->
+        val translation = replacements.getValue(match.value)
+        if (match.value !in source || translation in output) match.value else translation
+    } ?: output
+    fun validTerms(source: String, output: String) = matches(listOf(source)).none {
+        it.required && !output.contains(it.translation, ignoreCase = true)
+    }
     val translated = mutableMapOf<ImageSegment, String>()
     fun complete(source: String, output: String) {
-        val text = exactGlossaryTranslation(source, target, receipt) ?: output
+        val text = exact(source) ?: applyTerms(source, output)
         plan.copies.getValue(source).forEach { segment ->
             translated[segment] = text
             val parts = (0 until plan.parts.getValue(segment.index))
@@ -229,7 +254,7 @@ internal fun runImageBatches(
     var keptOriginal = 0
 
     fun keep(source: String) {
-        if (exactGlossaryTranslation(source, target, receipt) == null) keptOriginal++
+        if (exact(source) == null) keptOriginal++
         complete(source, source)
     }
 
@@ -237,14 +262,15 @@ internal fun runImageBatches(
         checkCancelled()
         val bytes = ByteArrayOutputStream()
         val template = TranslationRequest(source, target)
-        val terminology = terminologyBlock(glossaryMatches(listOf(source), target), target)
+        val terminology = terminologyBlock(matches(listOf(source)), target)
         val prefix = if (terminology.isEmpty()) template.prompt("") else terminology.substringBefore('\n') + "\n"
         val body = if (terminology.isEmpty()) source else terminology.removePrefix(prefix) + template.prompt(source)
         fallbackRequests++
         val hitLimit = translate(ImagePrompt(prefix, body, imageTokenCap(source, target))) { bytes.write(it) }
         limited = limited || hitLimit
         val output = bytes.toString(Charsets.UTF_8.name()).trim()
-        if (!hitLimit && output.isNotBlank() && '\n' !in output && preservesNumbers(source, output)) {
+        if (!hitLimit && output.isNotBlank() && '\n' !in output && preservesNumbers(source, output) &&
+            validTerms(source, applyTerms(source, output))) {
             complete(source, output)
         } else {
             keep(source)
@@ -259,7 +285,7 @@ internal fun runImageBatches(
             fun prompt(size: Int): ImagePrompt {
                 val batch = rows.subList(start, start + size)
                 val neighbours = if (includeNeighbours) plan.neighbourContext(batch) else emptyList()
-                return batchPrompt(batch, target, glossaryMatches(batch, target), neighbours, receipt, format,
+                return batchPrompt(batch, target, matches(batch), neighbours, receipt, format,
                     retry = !includeNeighbours)
             }
             var size = maximum
@@ -286,10 +312,15 @@ internal fun runImageBatches(
 
     fun infer(rows: List<String>, format: ImagePromptMode, prompt: ImagePrompt): List<String> {
         val separator = if (format == ImagePromptMode.Delimiters) '|' else '\n'
-        val parser = ImageBatchReader(rows, separator) { index, text -> complete(rows[index], text) }
+        val missingTerms = mutableListOf<Int>()
+        val parser = ImageBatchReader(rows, separator) { index, text ->
+            val source = rows[index]
+            if (exact(source) != null || validTerms(source, applyTerms(source, text))) complete(source, text)
+            else missingTerms += index
+        }
         val hitLimit = translate(prompt, parser::accept)
         limited = limited || hitLimit
-        return parser.finish(hitLimit).map(rows::get)
+        return (parser.finish(hitLimit) + missingTerms).sorted().map(rows::get)
     }
 
     val unresolved = mutableListOf<String>()
@@ -298,7 +329,7 @@ internal fun runImageBatches(
         unresolved += infer(rows, mode, prompt)
     }
     val retries = unresolved.filter { source ->
-        val known = exactGlossaryTranslation(source, target, receipt)
+        val known = exact(source)
         if (known != null) complete(source, known)
         known == null
     }

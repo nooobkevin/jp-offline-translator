@@ -67,9 +67,10 @@ class PerformanceMetricsTest {
 
     @Test fun nativeLoadProfileKeepsOnlyKnownMeasurements() {
         val profile = "Model load: 6400.0 ms\nOpen + metadata: 100.0 ms\nMapping + buffer setup: -1.0 ms\n" +
-            "Weight load + repack: 6000.0 ms\nLoad mode: mmap; mapped 1024.00 MiB; repacked 220.00 MiB\nWarmup: 0 ms (disabled)"
+            "Weight load + repack: 6000.0 ms\nLoad mode: mmap; mapped 1024.00 MiB; repacked 220.00 MiB\nWarmup: 0 ms (disabled)\n" +
+            "CPU extra buffers: off"
         val cold = LoadMetrics.read(profile, true)
-        assertEquals(LoadMetrics(6400.0, 100.0, null, 6000.0, 0.0, "mmap", 1024.0, 220.0), cold)
+        assertEquals(LoadMetrics(6400.0, 100.0, null, 6000.0, 0.0, "mmap", 1024.0, 220.0, "off"), cold)
         assertEquals(cold.copy(ms = null), LoadMetrics.read(profile, false))
         assertEquals(LoadMetrics(), LoadMetrics.read(profile.replace("mmap", "file:///private.txt"), true))
     }
