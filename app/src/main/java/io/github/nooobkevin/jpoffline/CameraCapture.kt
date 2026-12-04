@@ -9,6 +9,7 @@ import android.util.Size
 import androidx.activity.compose.BackHandler
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Camera
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
@@ -40,6 +41,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Observer
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
@@ -71,17 +74,24 @@ internal data class CameraControls(
     val takePhoto: () -> Unit,
 )
 
+internal data class CameraAnalysisFrame(val image: ImageProxy, val bufferToView: Matrix, val viewport: ImageSize)
+
 @Composable
 internal fun CameraPreview(
     immersive: Boolean = false,
     onCapture: (Bitmap, Long) -> Unit,
+    onAnalysis: ((CameraAnalysisFrame) -> Unit)? = null,
+    onAnalysisPaused: () -> Unit = {},
     content: @Composable (CameraControls, @Composable (Modifier) -> Unit) -> Unit,
 ) {
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
     val main = remember(context) { ContextCompat.getMainExecutor(context) }
-    val active = remember(owner) { AtomicBoolean(false) }
+    val analysisEnabled = onAnalysis != null
+    val active = remember(owner, analysisEnabled) { AtomicBoolean(false) }
     val deliver by rememberUpdatedState(onCapture)
+    val analyze by rememberUpdatedState(onAnalysis)
+    val pauseAnalysis by rememberUpdatedState(onAnalysisPaused)
     val view = remember(context) {
         PreviewView(context).apply {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
@@ -95,8 +105,12 @@ internal fun CameraPreview(
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
     var torchOn by remember { mutableStateOf(false) }
 
-    DisposableEffect(view, owner) {
+    DisposableEffect(view, owner, analysisEnabled) {
         active.set(true)
+        streaming = false
+        capture = null
+        capturing = false
+        error = null
         val preview = Preview.Builder().build()
         val still = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .setOutputFormat(ImageCapture.OUTPUT_FORMAT_JPEG)
@@ -105,6 +119,32 @@ internal fun CameraPreview(
                     ResolutionStrategy(Size(1600, 1200), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER),
                 ).build(),
             ).build()
+        val analysis = if (analysisEnabled) ImageAnalysis.Builder()
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .setResolutionSelector(
+                ResolutionSelector.Builder().setResolutionStrategy(
+                    ResolutionStrategy(Size(960, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER),
+                ).build(),
+            ).build() else null
+        val lifecycle = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) pauseAnalysis()
+        }
+        if (analysis != null) {
+            owner.lifecycle.addObserver(lifecycle)
+            analysis.setAnalyzer(main) { image ->
+                val sink = analyze
+                val sensorToView = if (streaming && !capturing && active.get()) view.sensorToViewTransform else null
+                val bufferToSensor = Matrix()
+                if (sink == null || sensorToView == null || view.width == 0 || view.height == 0 ||
+                    !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
+                    !image.imageInfo.sensorToBufferTransformMatrix.invert(bufferToSensor)) {
+                    image.close()
+                } else {
+                    val transform = Matrix().apply { setConcat(sensorToView, bufferToSensor) }
+                    sink(CameraAnalysisFrame(image, transform, ImageSize(view.width.toFloat(), view.height.toFloat())))
+                }
+            }
+        }
         val stream = Observer<PreviewView.StreamState> { streaming = it == PreviewView.StreamState.STREAMING }
         val torch = Observer<Int> { torchOn = it == androidx.camera.core.TorchState.ON }
         view.previewStreamState.observe(owner, stream)
@@ -118,7 +158,17 @@ internal fun CameraPreview(
                     val camera = if (provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) CameraSelector.DEFAULT_BACK_CAMERA
                     else CameraSelector.DEFAULT_FRONT_CAMERA
                     preview.setSurfaceProvider(view.surfaceProvider)
-                    cameraInstance = provider.bindToLifecycle(owner, camera, preview, still).also {
+                    view.display?.let { analysis?.targetRotation = it.rotation }
+                    val attached = if (analysis == null) provider.bindToLifecycle(owner, camera, preview, still) else {
+                        try {
+                            provider.bindToLifecycle(owner, camera, preview, still, analysis)
+                        } catch (_: IllegalArgumentException) {
+                            provider.unbind(preview, still, analysis)
+                            error = "Live analysis is unavailable on this camera. You can still take a photo."
+                            provider.bindToLifecycle(owner, camera, preview, still)
+                        }
+                    }
+                    cameraInstance = attached.also {
                         if (immersive) it.cameraInfo.torchState.observe(owner, torch)
                         boundCamera = it
                     }
@@ -134,7 +184,12 @@ internal fun CameraPreview(
             active.set(false)
             view.previewStreamState.removeObserver(stream)
             if (immersive) cameraInstance?.cameraInfo?.torchState?.removeObserver(torch)
-            bound?.unbind(preview, still)
+            if (analysis != null) {
+                analysis.clearAnalyzer()
+                owner.lifecycle.removeObserver(lifecycle)
+                pauseAnalysis()
+                bound?.unbind(preview, still, analysis)
+            } else bound?.unbind(preview, still)
         }
     }
 
@@ -150,6 +205,7 @@ internal fun CameraPreview(
             if (!streaming || capturing) return@takePhoto
             val started = SystemClock.elapsedRealtime()
             capturing = true
+            if (analysisEnabled) pauseAnalysis()
             error = null
             view.display?.let { still.targetRotation = it.rotation }
             still.takePicture(Dispatchers.IO.asExecutor(), object : ImageCapture.OnImageCapturedCallback() {

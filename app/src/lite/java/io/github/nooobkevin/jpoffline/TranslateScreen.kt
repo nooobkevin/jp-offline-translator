@@ -75,6 +75,9 @@ internal fun LensScreen(
     onGallery: () -> Unit = {},
     onCopy: () -> Unit = {},
     onShare: () -> Unit = {},
+    liveEnabled: Boolean = false,
+    liveShowing: Boolean = false,
+    onLiveToggle: (() -> Unit)? = null,
     preview: @Composable (Modifier) -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
@@ -139,6 +142,10 @@ internal fun LensScreen(
                         Button(onClick = onPacks) { Text("下載離線語言包") }
                     }
                 } else {
+                    onLiveToggle?.let { toggle ->
+                        TextButton(onClick = toggle) { Text(if (liveEnabled) "Live: on" else "Live: off") }
+                    }
+                    if (liveShowing) GoogleAttribution()
                     Box(Modifier.fillMaxWidth().padding(horizontal = 30.dp)) {
                         Surface(
                             onClick = onGallery, enabled = galleryEnabled, modifier = Modifier.align(Alignment.CenterStart)

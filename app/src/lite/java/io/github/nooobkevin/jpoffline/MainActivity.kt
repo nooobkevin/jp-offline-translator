@@ -129,7 +129,12 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
             flash = camera?.torchAvailable == true,
             flashOn = camera?.torchOn == true,
             packNeeded = !state.ready && !state.packsBusy,
-            status = camera?.error ?: if (camera?.capturing == true) "Capturing…" else state.status,
+            status = camera?.error ?: when {
+                camera?.capturing == true -> "Capturing…"
+                state.status.isNotBlank() -> state.status
+                live && state.liveEnabled && !state.ready -> "Install offline language packs for Live."
+                else -> ""
+            },
             onBack = back,
             onHistory = model::showHistory,
             onTorch = { camera?.toggleTorch?.invoke() },
@@ -148,8 +153,17 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
                     putExtra(Intent.EXTRA_TEXT, fullText)
                 }, null))
             },
-            preview = preview,
-        )
+            liveEnabled = state.liveEnabled,
+            liveShowing = live && camera?.ready == true && state.liveLayer?.overlays?.isNotEmpty() == true,
+            onLiveToggle = if (live) model::toggleLive else null,
+        ) { modifier ->
+            Box(modifier) {
+                preview(Modifier.matchParentSize())
+                if (live && state.liveEnabled && camera?.ready == true) {
+                    state.liveLayer?.let { LiveOverlay(it, Modifier.matchParentSize()) }
+                }
+            }
+        }
     }
     when {
         photo != null -> {
@@ -164,7 +178,12 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
                 }
             }
         }
-        cameraGranted -> CameraPreview(immersive = true, onCapture = model::recognizeCapture) { camera, preview ->
+        cameraGranted -> CameraPreview(
+            immersive = true,
+            onCapture = model::recognizeCapture,
+            onAnalysis = if (state.liveEnabled && state.ready) model::analyzeLive else null,
+            onAnalysisPaused = model::pauseLive,
+        ) { camera, preview ->
             controls(camera, preview)
         }
         else -> controls(null) { modifier ->
@@ -259,6 +278,9 @@ private fun BenchmarkPanel(state: LiteState, model: LiteModel) {
         }
     }
     HorizontalDivider()
+    OutlinedButton(onClick = model::cycleLiveInterval) { Text("Live interval: ${state.liveIntervalMs} ms") }
+    CopyTsv("Copy live metrics TSV", { model.liveMetrics().tsv() })
+    HorizontalDivider()
     OutlinedButton(onClick = model::probe, enabled = !state.busy) { Text("系統翻譯探測") }
     Text("Android 12+。管理介面存在不代表廠商提供語言模型。-1 = 無符合項目；-2 = 查詢失敗。")
     state.probe?.let { probe ->
@@ -278,8 +300,13 @@ internal fun GoogleAttribution() {
 
 @Composable
 private fun CopyTsv(label: String, report: String, enabled: Boolean = true) {
+    CopyTsv(label, { report }, enabled)
+}
+
+@Composable
+private fun CopyTsv(label: String, report: () -> String, enabled: Boolean = true) {
     val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
-    OutlinedButton(onClick = { clipboard.setPrimaryClip(ClipData.newPlainText(label, report)) }, enabled = enabled) {
+    OutlinedButton(onClick = { clipboard.setPrimaryClip(ClipData.newPlainText(label, report())) }, enabled = enabled) {
         Text(label)
     }
 }

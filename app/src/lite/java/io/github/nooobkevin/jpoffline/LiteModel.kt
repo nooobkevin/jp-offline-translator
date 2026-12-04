@@ -4,9 +4,11 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.net.Uri
 import android.os.Process
+import android.os.PowerManager
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -14,6 +16,7 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -54,6 +57,9 @@ internal data class LiteState(
     val output: String = "",
     val rows: List<LiteBenchmarkRow> = emptyList(),
     val probe: SystemProbe? = null,
+    val liveEnabled: Boolean = false,
+    val liveIntervalMs: Long = 550,
+    val liveLayer: LiveLayer? = null,
 ) {
     val ready get() = readyFor(target)
     fun readyFor(target: LiteTarget) = target.packs.all { packs[it]?.stage == PackStage.Ready }
@@ -99,6 +105,15 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
     private var warmup: Job? = null
     private var warmupDoneMs = -1L
     private var warmupMs = -1L
+    private val liveThrottle = LiveThrottle()
+    private val liveTracker = LiveTracker()
+    private val liveCache = LiveTranslationCache()
+    private val power by lazy { app.getSystemService(PowerManager::class.java) }
+    private var liveJob: Job? = null
+    private var liveGeneration = 0L
+    private var liveReport = LiveReport(LiveCounts(0, 0, 0, 0))
+    private var lastThermalCheck: Long? = null
+    private var thermalStatus = PowerManager.THERMAL_STATUS_NONE
 
     private data class Capture(
         val started: Long,
@@ -158,6 +173,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
 
     fun target(target: LiteTarget) {
         if (mutable.value.busy || target == mutable.value.target) return
+        pauseLive()
         mutable.update {
             it.copy(target = target, output = "", photo = it.photo?.let { photo -> LitePhoto(photo.image, target) })
         }
@@ -165,6 +181,108 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun text(text: String) = mutable.update { it.copy(text = text, output = "") }
+
+    fun toggleLive() {
+        pauseLive()
+        mutable.update { it.copy(liveEnabled = !it.liveEnabled) }
+    }
+
+    fun cycleLiveInterval() {
+        mutable.update { it.copy(liveIntervalMs = when (it.liveIntervalMs) {
+            450L -> 550L
+            550L -> 700L
+            else -> 450L
+        }) }
+    }
+
+    fun pauseLive() {
+        liveGeneration++
+        liveJob?.cancel()
+        liveJob = null
+        liveThrottle.pause(now())
+        liveTracker.reset()
+        mutable.update { it.copy(liveLayer = null) }
+    }
+
+    fun liveMetrics() = liveReport.copy(counts = liveThrottle.counts(now()), thermal = thermalStatus)
+
+    fun analyzeLive(frame: CameraAnalysisFrame) {
+        val started = now()
+        val current = mutable.value
+        if (lastThermalCheck?.let { started - it < 1_000 } != true) {
+            lastThermalCheck = started
+            thermalStatus = power?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
+        }
+        val heat = when {
+            thermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL -> LiveHeat.Critical
+            thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE -> LiveHeat.Hot
+            else -> LiveHeat.Normal
+        }
+        val allowed = current.liveEnabled && current.ready && !current.busy && current.photo == null
+        if (!liveThrottle.offer(started, current.liveIntervalMs, heat, liveTracker.still, allowed)) {
+            frame.image.close()
+            if (heat == LiveHeat.Critical && current.liveLayer != null) {
+                liveTracker.reset()
+                mutable.update { it.copy(liveLayer = null) }
+            }
+            return
+        }
+        val epoch = liveGeneration
+        val rotation = frame.image.imageInfo.rotationDegrees
+        val buffer = ImageSize(frame.image.width.toFloat(), frame.image.height.toFloat())
+        liveJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                val bitmap = try {
+                    withContext(Dispatchers.Default) {
+                        val raw = frame.image.toBitmap()
+                        if (rotation == 0) raw else Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height,
+                            Matrix().apply { setRotate(rotation.toFloat()) }, false).also { if (it !== raw) raw.recycle() }
+                    }
+                } finally {
+                    frame.image.close()
+                }
+                val ocrStarted = now()
+                val (image, recognizedAt, groupingMs) = ocr(bitmap)
+                val imageSize = bitmap.imageSize
+                val imageBounds = ImageRect(0f, 0f, imageSize.width, imageSize.height)
+                val tracked = liveTracker.observe(image.lines.take(32).mapNotNull { paragraph ->
+                    val box = paragraph.region?.bounds?.intersect(imageBounds) ?: return@mapNotNull null
+                    LiveParagraph(paragraph.text, ImageRect(box.left / imageSize.width, box.top / imageSize.height,
+                        box.right / imageSize.width, box.bottom / imageSize.height))
+                })
+                val mtStart = now()
+                val (translations, misses) = liveCache.translate(current.target, tracked) {
+                    infer(LiteRuntime.engine, current.target, it).lines
+                }
+                val mtMs = if (misses == 0) 0 else now() - mtStart
+                val overlays = withContext(Dispatchers.Default) {
+                    tracked.mapIndexedNotNull { index, paragraph ->
+                        val bounds = projectLiveBox(paragraph.box, buffer, rotation, frame.viewport) { point ->
+                            val coords = floatArrayOf(point.x, point.y)
+                            frame.bufferToView.mapPoints(coords)
+                            ImagePoint(coords[0], coords[1])
+                        } ?: return@mapIndexedNotNull null
+                        val color = 0xff202124.toInt()
+                        prepareParagraphOverlay(OverlayLabel(OverlayLineBox(index, bounds), translations[index], color))
+                    }
+                }
+                if (epoch == liveGeneration && thermalStatus < PowerManager.THERMAL_STATUS_CRITICAL) {
+                    mutable.update { it.copy(liveLayer = LiveLayer(frame.viewport, overlays)) }
+                    liveReport = LiveReport(liveThrottle.counts(now()), recognizedAt - ocrStarted,
+                        groupingMs, mtMs, now() - started, misses, thermalStatus)
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                if (epoch == liveGeneration) {
+                    liveTracker.reset()
+                    mutable.update { it.copy(liveLayer = null) }
+                }
+            } finally {
+                if (epoch == liveGeneration) liveThrottle.finish(now())
+            }
+        }
+    }
 
     fun translateText() = run("Translating offline…") {
         val current = mutable.value
@@ -416,6 +534,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
 
     private fun run(message: String, work: suspend () -> Unit) {
         if (mutable.value.busy) return
+        pauseLive()
         val current = ++generation
         mutable.update { it.copy(busy = true, status = message) }
         operation = viewModelScope.launch {

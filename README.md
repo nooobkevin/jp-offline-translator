@@ -41,6 +41,8 @@ Lite groups geometrically compatible Japanese OCR lines into paragraphs before t
 
 Cold-open timing requires granting camera permission first, then force-stopping Lite and reopening it. `open_to_preview_ms` starts at the initial Activity entry and survives rotation; `process_to_preview_ms` starts at Android's recorded process start. Both end when CameraX first reports a streaming preview and the shutter is enabled. Benchmark `total_ms` excludes drawing; `capture_to_draw_ms` is the measured end-to-end capture result.
 
+Tap **Live: off** below the viewfinder to enable live overlays with installed packs. Live needs two matching observations before committing a changed scene, backs off for still scenes and severe thermal status, and pauses when the app stops or the camera freezes. The shutter still runs independent full-quality photo OCR. In **Benchmark**, cycle the analysis interval (450/550/700 ms) and tap **Copy live metrics TSV**. It reports delivered frames admitted/skipped, work and observation-window milliseconds, per-mille analyzer duty cycle, the last frame's stage times through overlay publication, and the number of cache misses. CameraX may itself drop extra frames before delivery; these are not counted. Live can be unavailable on cameras that cannot bind analysis alongside preview and still capture.
+
 For host UI snapshots only, set `LITE_SCREEN_DIR` to an output folder containing a self-generated `synthetic-japanese.jpg`, then run `./gradlew testLiteDebugUnitTest --tests '*TranslateScreenSnapshotTest'`. Roborazzi renders the controls with a camera placeholder and mock translation. Leave `LITE_SCREEN_DIR` unset for APK builds.
 
 ## Load the model
