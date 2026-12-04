@@ -7,8 +7,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.ManagedActivityResultLauncher
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -18,47 +20,52 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<LiteModel>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val opened = SystemClock.elapsedRealtime()
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        val bar = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        enableEdgeToEdge(bar, bar)
+        model.opened(opened)
         if (savedInstanceState == null) acceptShare(intent)
-        setContent { MaterialTheme { Surface(Modifier.fillMaxSize()) { LiteApp(model) } } }
+        setContent { LiteTheme { LiteApp(model, opened, ::finish) } }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -76,107 +83,151 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun LiteApp(model: LiteModel) {
+internal fun LiteTheme(content: @Composable () -> Unit) {
+    MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xffa8c7fa)), content = content)
+}
+
+private enum class Panel { Packs, Tools, Source, Target }
+
+@Composable
+private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
     val state by model.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { it?.let(model::recognize) }
-    var cameraOpen by rememberSaveable { mutableStateOf(false) }
-    var cameraDenied by rememberSaveable { mutableStateOf(false) }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        cameraOpen = granted
-        cameraDenied = !granted
+    var cameraGranted by rememberSaveable {
+        mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
     }
-    Column(Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(horizontal = 16.dp)) {
-        Text("JP Offline Lite", style = MaterialTheme.typography.headlineSmall)
-        if (cameraOpen && state.screen == LiteScreen.Image && !state.busy) {
-            CameraCapture(onClose = { cameraOpen = false }) {
-                cameraOpen = false
-                model.recognizeCapture(it)
-            }
-            return@Column
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            LiteScreen.entries.forEach { screen ->
-                FilterChip(state.screen == screen, onClick = { model.select(screen) }, label = { Text(screen.label) })
-            }
-        }
-        HorizontalDivider()
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                LiteTarget.entries.forEach { target ->
-                    FilterChip(state.target == target, onClick = { model.target(target) }, enabled = !state.busy,
-                        label = { Text(target.label) })
+    var panel by rememberSaveable { mutableStateOf<Panel?>(null) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { cameraGranted = it }
+    val photo = state.photo
+    val live = photo == null
+    val clipboard = context.getSystemService(ClipboardManager::class.java)
+    val fullText = photo?.translated?.joinToString("\n").orEmpty()
+    val back = {
+        if (!live || state.busy) model.closePhoto() else finish()
+    }
+    BackHandler(enabled = !live || state.busy, onBack = back)
+    LaunchedEffect(opened) {
+        delay(1_500)
+        model.startWarmup(opened, previewReady = false)
+    }
+    val controls: @Composable (CameraControls?, @Composable (Modifier) -> Unit) -> Unit = { camera, preview ->
+        if (camera?.ready == true && !state.busy) SideEffect { model.startWarmup(opened, previewReady = true) }
+        LensScreen(
+            source = state.source.label,
+            target = state.target.cameraLabel,
+            result = !live,
+            shutterEnabled = camera?.ready == true && !state.busy,
+            galleryEnabled = !state.busy && camera?.capturing != true,
+            translated = fullText.isNotBlank(),
+            history = state.hasHistory && !state.busy,
+            flash = camera?.torchAvailable == true,
+            flashOn = camera?.torchOn == true,
+            packNeeded = !state.ready && !state.packsBusy,
+            status = camera?.error ?: if (camera?.capturing == true) "Capturing…" else state.status,
+            onBack = back,
+            onHistory = model::showHistory,
+            onTorch = { camera?.toggleTorch?.invoke() },
+            onSource = { panel = Panel.Source },
+            onTarget = { panel = Panel.Target },
+            onPacks = { panel = Panel.Packs },
+            onBenchmark = { panel = Panel.Tools },
+            onCapture = { camera?.takePhoto?.invoke() },
+            onGallery = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+            onCopy = { clipboard.setPrimaryClip(ClipData.newPlainText("Translation", fullText)) },
+            onShare = {
+                context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, fullText)
+                }, null))
+            },
+            preview = preview,
+        )
+    }
+    when {
+        photo != null -> {
+            val view = LocalView.current
+            controls(null) { modifier ->
+                FrozenPhoto(photo, modifier) {
+                    val time = SystemClock.elapsedRealtime()
+                    view.post { model.overlayDrawn(photo.token, time) }
                 }
             }
-            if (!state.ready || state.screen == LiteScreen.Benchmark) PackPanel(state, model)
-            when (state.screen) {
-                LiteScreen.Image -> PhotoPanel(state, model, picker) {
-                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-                        PackageManager.PERMISSION_GRANTED) {
-                        cameraOpen = true
-                    } else permission.launch(Manifest.permission.CAMERA)
-                }
-                LiteScreen.Text -> {
-                    OutlinedTextField(state.text, model::text, Modifier.fillMaxWidth(), enabled = !state.busy,
-                        label = { Text("日本語") })
-                    Button(onClick = model::translate, enabled = !state.busy && state.ready && state.text.isNotBlank()) {
-                        Text("Translate with Google")
-                    }
-                    SelectionContainer { Text(state.output) }
-                    if (state.output.isNotBlank()) GoogleAttribution()
-                }
-                LiteScreen.Benchmark -> BenchmarkPanel(state, model)
-            }
-            if (cameraDenied && state.screen == LiteScreen.Image) Text("相機權限未授予，仍可選取照片。")
-            if (state.status.isNotBlank()) Text(state.status)
         }
+        cameraGranted -> CameraPreview(immersive = true, onCapture = model::recognizeCapture) { camera, preview ->
+            controls(camera, preview)
+        }
+        else -> controls(null) { modifier ->
+            Box(modifier.background(Color(0xff101114)), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                OutlinedButton(onClick = { permission.launch(Manifest.permission.CAMERA) }) { Text("Enable camera") }
+            }
+        }
+    }
+    when (panel) {
+        Panel.Source -> ToolsDialog("Source language", { panel = null }) {
+            Text("Lite detects Japanese text only. Both options use offline Japanese OCR.")
+            LiteSource.entries.forEach { option ->
+                TextButton(onClick = { model.source(option); panel = null }) { Text(option.label) }
+            }
+        }
+        Panel.Target -> ToolsDialog("Translate to", { panel = null }) {
+            LiteTarget.entries.forEach { option ->
+                TextButton(enabled = !state.busy, onClick = { model.target(option); panel = null }) {
+                    Text(if (option == LiteTarget.Chinese) "Chinese (Simplified)" else option.label)
+                }
+            }
+        }
+        Panel.Packs -> ToolsDialog("下載離線語言包", { panel = null }) {
+            for (pack in LanguagePack.entries) {
+                val status = state.packs.getValue(pack)
+                val reason = status.errorCode?.let { "（${packErrorReason(it)}，代碼 $it）" }.orEmpty()
+                Text("${pack.label}：${status.stage.label}$reason")
+            }
+            Text("English：使用日本語包，不需額外下載")
+            Button(onClick = model::download, enabled = !state.packsBusy && !state.ready) { Text("下載離線語言包") }
+            TextButton(onClick = model::checkPacks, enabled = !state.packsBusy) { Text("重新檢查") }
+        }
+        Panel.Tools -> ToolsDialog("Benchmark & system probe", { panel = null }) {
+            BenchmarkPanel(state, model)
+        }
+        null -> Unit
     }
 }
 
 @Composable
-private fun PackPanel(state: LiteState, model: LiteModel) {
-    for (pack in LanguagePack.entries) {
-        val status = state.packs.getValue(pack)
-        val reason = status.errorCode?.let { "（${packErrorReason(it)}，代碼 $it）" }.orEmpty()
-        Text("${pack.label}：${status.stage.label}$reason")
+internal fun FrozenPhoto(photo: LitePhoto, modifier: Modifier, onOverlayDrawn: () -> Unit = {}) {
+    key(photo.image.bitmap) {
+        val labels = androidx.compose.runtime.remember(photo.prepared) { photo.prepared.map(PreparedOverlay::label) }
+        OverlayPreview(
+            photo.image.bitmap, labels, labels.isNotEmpty(), null, {}, modifier,
+            photo.token, photo.prepared, onOverlayDrawn,
+        ) {}
     }
-    Text("English：使用日本語包，不需額外下載")
-    Button(onClick = model::download, enabled = !state.busy && !state.ready) { Text("下載離線語言包") }
-    TextButton(onClick = model::refreshPacks, enabled = !state.busy) { Text("重新檢查") }
 }
 
 @Composable
-private fun PhotoPanel(
-    state: LiteState,
-    model: LiteModel,
-    picker: ManagedActivityResultLauncher<PickVisualMediaRequest, Uri?>,
-    openCamera: () -> Unit,
-) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(onClick = {
-            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-        }, enabled = !state.busy) { Text("Pick image") }
-        OutlinedButton(onClick = openCamera, enabled = !state.busy) { Text("Camera") }
-    }
-    state.image?.let { image ->
-        ImageOverlay(image, state.overlay, enabled = state.overlay.isNotEmpty(),
-            attribution = { GoogleAttribution() }, onViewport = {})
-        Button(onClick = model::translate, enabled = !state.busy && state.ready && image.lines.isNotEmpty()) {
-            Text("Translate with Google")
-        }
-    }
+private fun ToolsDialog(title: String, dismiss: () -> Unit, content: @Composable () -> Unit) {
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(title) },
+        text = {
+            Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) { content() }
+        },
+        confirmButton = { TextButton(onClick = dismiss) { Text("Done") } },
+    )
 }
 
 @Composable
 private fun BenchmarkPanel(state: LiteState, model: LiteModel) {
     Button(onClick = model::benchmark, enabled = !state.busy && state.ready) { Text("一鍵完整測試") }
-    Text("照片（若已選取）與短句各測三次：冷啟一次、暖啟兩次。照片計時含 OCR，不含選取與解碼。")
+    Text("照片（若已選取）與短句各測三次：冷啟一次、暖啟兩次。-1 = 未測得。")
+    if (state.busy) Text(state.status.ifBlank { "Benchmark running…" })
     if (state.rows.isNotEmpty()) {
         CopyTsv("Copy results TSV", state.rows.liteTsv(), enabled = !state.busy)
         state.rows.forEach { row ->
             val kind = if (row.photo) "Photo" else "Sentence"
-            val trial = if (row.trial == 0) "cold" else "warm ${row.trial}/2"
+            val trial = when (row.trial) { -1 -> "capture"; 0 -> "cold"; else -> "warm ${row.trial}/2" }
             Text("ML Kit · $kind · $trial: ${if (row.ok) "${row.totalMs} ms" else "failed"}")
         }
     }
@@ -190,8 +241,10 @@ private fun BenchmarkPanel(state: LiteState, model: LiteModel) {
     }
 }
 
+internal val LiteTarget.cameraLabel get() = if (this == LiteTarget.Chinese) "Chinese" else label
+
 @Composable
-private fun GoogleAttribution() {
+internal fun GoogleAttribution() {
     Image(painterResource(R.drawable.powered_by_google_translate), "Powered by Google Translate",
         Modifier.background(Color.White).padding(2.dp))
 }

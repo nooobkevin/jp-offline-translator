@@ -8,6 +8,7 @@ import android.media.ExifInterface
 import android.net.Uri
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import kotlinx.coroutines.tasks.await
 import java.io.IOException
@@ -20,12 +21,19 @@ internal val Bitmap.imageSize: ImageSize get() = ImageSize(width.toFloat(), heig
 
 internal suspend fun recognizeJapanese(bitmap: Bitmap, wholeBlocks: Boolean = false): List<OcrLine> {
     val recognizer = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
-    val result = try {
-        recognizer.process(InputImage.fromBitmap(bitmap, 0)).await()
+    return try {
+        recognizeJapanese(bitmap, recognizer, wholeBlocks)
     } finally {
         recognizer.close()
     }
-    return result.textBlocks.flatMapIndexed { block, recognizedBlock ->
+}
+
+internal suspend fun recognizeJapanese(
+    bitmap: Bitmap,
+    recognizer: TextRecognizer,
+    wholeBlocks: Boolean,
+): List<OcrLine> = recognizer.process(InputImage.fromBitmap(bitmap, 0)).await()
+    .textBlocks.flatMapIndexed { block, recognizedBlock ->
         val areas = if (wholeBlocks) {
             listOf(Triple(recognizedBlock.text, recognizedBlock.boundingBox, recognizedBlock.cornerPoints))
         } else {
@@ -46,9 +54,8 @@ internal suspend fun recognizeJapanese(bitmap: Bitmap, wholeBlocks: Boolean = fa
             )
         }
     }
-}
 
-internal fun decodeOcrBitmap(resolver: ContentResolver, uri: Uri): Bitmap {
+internal fun decodeOcrBitmap(resolver: ContentResolver, uri: Uri, maxEdge: Int = 3072): Bitmap {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
     check(bounds.outWidth > 0 && bounds.outHeight > 0) { "Could not read the selected image." }
@@ -61,7 +68,7 @@ internal fun decodeOcrBitmap(resolver: ContentResolver, uri: Uri): Bitmap {
     }
     val options = BitmapFactory.Options().apply {
         inPreferredConfig = Bitmap.Config.ARGB_8888
-        inSampleSize = imageSampleSize(bounds.outWidth, bounds.outHeight, maxEdge = 3072)
+        inSampleSize = imageSampleSize(bounds.outWidth, bounds.outHeight, maxEdge = maxEdge)
     }
     val sampled = checkNotNull(resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }) {
         "Could not decode the selected image."

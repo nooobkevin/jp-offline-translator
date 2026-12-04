@@ -79,12 +79,7 @@ internal fun ImageOverlay(
                 label = { Text("Translation") },
             )
         }
-        val backgrounds = remember(image) {
-            layoutLineBoxes(image.lines.map { it.region }, image.bitmap.imageSize).map { box ->
-                val color = sampleLineBackground(box.bounds, image.bitmap.width, image.bitmap.height, image.bitmap::getPixel)
-                box to color
-            }
-        }
+        val backgrounds = remember(image) { overlayBackgrounds(image) }
         val labels = remember(showOverlay, backgrounds, translations) {
             if (showOverlay) backgrounds.mapNotNull { (box, color) ->
                 translations[box.index]?.let { OverlayLabel(box, it, color) }
@@ -129,15 +124,24 @@ internal fun ImageOverlay(
     }
 }
 
-private data class OverlayLabel(val box: OverlayLineBox, val text: String, val background: Int)
+internal fun overlayBackgrounds(image: OcrImage) =
+    layoutLineBoxes(image.lines.map { it.region }, image.bitmap.imageSize).map { box ->
+        box to sampleLineBackground(box.bounds, image.bitmap.width, image.bitmap.height, image.bitmap::getPixel)
+    }
+
+internal data class OverlayLabel(val box: OverlayLineBox, val text: String, val background: Int)
 
 @Composable
-private fun OverlayPreview(
+internal fun OverlayPreview(
     bitmap: Bitmap,
     labels: List<OverlayLabel>,
     showOverlay: Boolean,
     selection: OverlayLineBox?,
     onViewport: (ImageRect?) -> Unit,
+    modifier: Modifier = Modifier.fillMaxWidth().height(340.dp),
+    drawToken: Long = 0,
+    prepared: List<PreparedOverlay>? = null,
+    onOverlayDrawn: () -> Unit = {},
     onTap: (Int) -> Unit,
 ) {
     var zoom by remember { mutableFloatStateOf(1f) }
@@ -165,8 +169,10 @@ private fun OverlayPreview(
         hitOverlayLine(labels.map { it.box }, fit, ImagePoint(pan.x, pan.y), ImagePoint(tap.x, tap.y))?.let(onTap)
     }
     val selectionColor = MaterialTheme.colorScheme.primary.toArgb()
+    val firstDraw = remember(drawToken) { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val notify by rememberUpdatedState(onOverlayDrawn)
     Box(
-        Modifier.fillMaxWidth().height(340.dp).clipToBounds()
+        modifier.clipToBounds()
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .onSizeChanged {
                 viewport = it
@@ -187,7 +193,7 @@ private fun OverlayPreview(
                 val imageRect = RectF(0f, 0f, bitmap.width.toFloat(), bitmap.height.toFloat())
                 val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
                 val background = Paint()
-                val overlays = labels.map(::prepareOverlay)
+                val overlays = prepared ?: labels.map(::prepareOverlay)
                 val selectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = selectionColor
                     style = Paint.Style.STROKE
@@ -219,16 +225,17 @@ private fun OverlayPreview(
                             drawRect(left, top, right, bottom, selectionPaint)
                         }
                     }
+                    if (showOverlay && firstDraw.compareAndSet(false, true)) notify()
                 }
             },
     )
 }
 
-private data class PreparedOverlay(val label: OverlayLabel, val text: String, val ink: Paint, val baselineOffset: Float)
+internal data class PreparedOverlay(val label: OverlayLabel, val text: String, val ink: Paint, val baselineOffset: Float)
 
 private val lineWhitespace = Regex("\\s+")
 
-private fun prepareOverlay(label: OverlayLabel): PreparedOverlay {
+internal fun prepareOverlay(label: OverlayLabel): PreparedOverlay {
     val bounds = label.box.bounds
     val text = label.text.replace(lineWhitespace, " ")
     val ink = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
