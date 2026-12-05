@@ -30,8 +30,13 @@ private val digitSpace = Regex("""(?<=[0-9０-９])[ \t　]+(?=[0-9０-９])""")
 private val numericTilde = Regex("""(?<=\d)[〜～~](?=\d)""")
 private val roomNumberO = Regex("""(?<![A-Za-z0-9])([0-9]+)[ \t]*[Oo][ \t]*([0-9]+)(?=\s*号室)""")
 private val cardMisread = Regex("""カ[ \t]*一[ \t]*ド""")
+private const val WebPrefix = """(?:https?://|www\.)"""
+private const val Cpp = """[Cc]\+\+"""
 private val latinSpan = Regex(
-    """(?i:https?://[A-Z0-9._~:/?#\[\]@!${'$'}&'()*+,;=%-]*[A-Z0-9_~/#@%+=-])|(?<![\p{IsLatin}0-9])[Cc]\+\+|(?:[0-9０-９]+[./:_@+%&'’\-]*)?\p{IsLatin}[\p{IsLatin}\p{M}0-9０-９]*+(?:[ \t./:_@+%&'’\-]++[\p{IsLatin}\p{M}0-9０-９]++)*+""",
+    """(?i:$WebPrefix[A-Z0-9._~:/?#\[\]@!${'$'}&'()*+,;=%-]*[A-Z0-9_~/#@%+=-])|(?<![\p{IsLatin}0-9])$Cpp|(?:[0-9０-９]+[./:_@+%&'’\-]*)?\p{IsLatin}[\p{IsLatin}\p{M}0-9０-９]*+(?:[ \t./:_@+%&'’\-]++(?!(?i:$WebPrefix)|$Cpp)[\p{IsLatin}\p{M}0-9０-９]++)*+""",
+)
+private val outputNumber = Regex(
+    """[¥￥$＄€£＋+\-－]?[0-9０-９]+(?:[.,，．:/：／\-－～〜~–—][0-9０-９]+)*[%％]?""",
 )
 
 internal data class LiteTextSource(val text: String, val tightGaps: List<IntRange> = emptyList()) {
@@ -112,7 +117,9 @@ internal fun normalizeJapaneseOcr(raw: String): String {
     return numericTilde.replace(cardMisread.replace(width, "カード"), "~").replace("エレベ一ター", "エレベーター")
 }
 
-internal data class LiteSpan(val text: String, val send: Boolean = false, val glossary: Boolean = false)
+internal data class LiteSpan(
+    val text: String, val send: Boolean = false, val glossary: Boolean = false, val verbatim: Boolean = false,
+)
 
 internal data class LiteTextPlan(val units: List<List<LiteSpan>>) {
     val requests = units.asSequence().flatten().filter(LiteSpan::send).map(LiteSpan::text).distinct().toList()
@@ -120,7 +127,14 @@ internal data class LiteTextPlan(val units: List<List<LiteSpan>>) {
     fun restore(translations: List<String>): List<String> {
         require(requests.size == translations.size)
         val output = requests.zip(translations).toMap()
-        return units.map { pieces -> pieces.joinToString("") { if (it.send) output.getValue(it.text) else it.text } }
+        return units.map { pieces ->
+            pieces.joinToString("") { piece ->
+                val value = if (piece.send) output.getValue(piece.text) else piece.text
+                if (piece.verbatim) value else outputNumber.replace(value) {
+                    numericTilde.replace(Normalizer.normalize(it.value, Normalizer.Form.NFKC), "~")
+                }
+            }
+        }
     }
 
     fun hasTranslation(index: Int) = units[index].any { it.send || it.glossary }
@@ -133,7 +147,9 @@ internal fun planLiteSources(sources: List<LiteTextSource>, chinese: Boolean): L
     LiteTextPlan(sources.map { source ->
         val text = source.text
         val script = text.rowScript()
-        if (script != RowScript.Japanese && script != RowScript.Mixed) return@map listOf(LiteSpan(text))
+        if (script != RowScript.Japanese && script != RowScript.Mixed) {
+            return@map listOf(LiteSpan(text, verbatim = script == RowScript.Latin))
+        }
         buildList {
             fun addJapanese(from: Int, to: Int) {
                 val chunk = text.substring(from, to)
@@ -154,7 +170,7 @@ internal fun planLiteSources(sources: List<LiteTextSource>, chinese: Boolean): L
             if (script == RowScript.Mixed) {
                 for (span in protectedLatin(text)) {
                     addJapanese(start, span.range.first)
-                    add(LiteSpan(span.value))
+                    add(LiteSpan(span.value, verbatim = true))
                     start = span.range.last + 1
                 }
             }

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -23,6 +24,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -221,11 +224,19 @@ class TranslateScreenSnapshotTest {
         val frame = Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888)
         var viewport: ImageRect? = null
         var fontFloor = 0f
+        var layouts = 0
         val restoration = StateRestorationTester(compose)
         restoration.setContent {
             LiteTheme {
+                val layout = remember {
+                    { minimum: Float ->
+                        layouts++
+                        fontFloor = minimum
+                        emptyList<PreparedOverlay>()
+                    }
+                }
                 OverlayPreview(frame, emptyList(), true, null, { viewport = it },
-                    Modifier.size(200.dp), layoutFrozen = { fontFloor = it; emptyList() }) {}
+                    Modifier.size(200.dp), layoutFrozen = layout) {}
             }
         }
         val fit = compose.runOnIdle { checkNotNull(viewport) }
@@ -242,9 +253,12 @@ class TranslateScreenSnapshotTest {
         val zoomFontFloor = compose.runOnIdle { fontFloor }
         assertTrue("Fit floor $fitFontFloor; zoomed floor $zoomFontFloor",
             zoomFontFloor > 0f && zoomFontFloor < fitFontFloor)
+        val layoutsBeforePan = compose.runOnIdle { layouts }
         photo.performTouchInput { swipe(center, center + Offset(width * .19f, 0f)) }
         val panned = compose.runOnIdle { checkNotNull(viewport) }
         assertTrue(panned.left < zoomed.left)
+        photo.captureRoboImage(dir.resolve("overlay-pan-host.png").absolutePath)
+        assertEquals(layoutsBeforePan, compose.runOnIdle { layouts })
         restoration.emulateSavedInstanceStateRestore()
         val restored = compose.runOnIdle { checkNotNull(viewport) }
         assertEquals(panned.left, restored.left, .01f)
@@ -252,14 +266,24 @@ class TranslateScreenSnapshotTest {
     }
 
     @Test fun translationHelpDisplaysAttributionLinkAndDisclaimer() {
+        var link: String? = null
         compose.setContent {
             LiteTheme {
-                Column(Modifier.testTag("translation-help")) { TranslationHelp() }
+                CompositionLocalProvider(LocalUriHandler provides object : UriHandler {
+                    override fun openUri(uri: String) {
+                        link = uri
+                        throw IllegalArgumentException("No browser")
+                    }
+                }) {
+                    Column(Modifier.testTag("translation-help")) { TranslationHelp() }
+                }
             }
         }
         compose.onNodeWithText("Google Translate powers automatic translation", substring = true).assertExists()
         compose.onNodeWithText("Google Cloud Translation").assertIsEnabled()
         compose.onNodeWithText("GOOGLE DISCLAIMS ALL WARRANTIES", substring = true).assertExists()
         compose.onNodeWithTag("translation-help").captureRoboImage(dir.resolve("translation-help-host.png").absolutePath)
+        compose.onNodeWithText("Google Cloud Translation").performClick()
+        assertEquals("https://cloud.google.com/translate", compose.runOnIdle { link })
     }
 }

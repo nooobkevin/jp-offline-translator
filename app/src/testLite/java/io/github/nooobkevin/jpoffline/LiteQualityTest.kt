@@ -39,8 +39,8 @@ class LiteQualityTest {
     @Test fun hospitalityGlossaryUsesKnownLabelsOnly() {
         val terms = linkedMapOf("号室" to "房间", "お名前:" to "姓名:", "清掃" to "清洁",
             "営業時間" to "营业时间", "フロント" to "前台", "チェックイン" to "入住登记",
-            "チェックアウト" to "退房", "禁煙" to "禁止吸烟", "定休日" to "公休日",
-            "受付" to "前台", "受付時間：9:00" to "受理时间:9:00",
+            "チェックアウト" to "退房", "禁煙" to "禁止吸烟", "定休日" to "固定休息日",
+            "受付" to "接待处", "受付時間" to "接待时间", "受付時間：9:00" to "接待时间:9:00",
             "注意" to "注意", "営業時間: 9:30~17:00" to "营业时间: 9:30~17:00")
         val plan = planLiteText(terms.keys.toList(), chinese = true)
         assertTrue(plan.requests.isEmpty())
@@ -87,19 +87,47 @@ class LiteQualityTest {
         assertEquals(listOf("コーヒー", "123階", "ビール ウイスキー", "1 2 3階", "カ フェ"), plan.requests)
     }
 
-    @Test fun copyAndShareRetainUntouchedOcrAndProtectUrlsAndCpp() {
+    @Test fun copyAndShareNormalizeNumbersButProtectUntouchedLatinUrlsAndCpp() {
         val standalone = "  ￥１，２００  "
         val url = "https://example.com/a?x=1&y=two#section"
         val input = listOf(qualityRow(standalone, 0, 0, 120), qualityRow("  ＋ Ｃafé →", 0, 44, 100),
             qualityRow("詳しくは $url を参照。C++を使う", 0, 88, 330, block = 1))
         val plan = planLiteSources(groupParagraphs(input).map(OcrParagraph::source), chinese = false)
         assertEquals(listOf("詳しくは", "を参照。", "を使う"), plan.requests)
-        assertEquals(listOf(standalone, "  ＋ Ｃafé →", "See $url for details.C++ is used"),
+        assertEquals(listOf("  ¥1,200  ", "  ＋ Ｃafé →", "See $url for details.C++ is used"),
             plan.restore(listOf("See", "for details.", " is used")))
         val mixed = planLiteText(listOf("ＡＢＣ ￥１，２００"), chinese = false)
         assertEquals(listOf("ＡＢＣ ￥１，２００"), mixed.restore(emptyList()))
         val mixedJapanese = planLiteText(listOf("入口 Café ￥１，２００"), chinese = false)
-        assertEquals(listOf("Entrance Café ￥１，２００"), mixedJapanese.restore(listOf("Entrance")))
+        assertEquals(listOf("Entrance Café ¥1,200"), mixedJapanese.restore(listOf("Entrance")))
+    }
+
+    @Test fun copyAndShareJoinWrappedNumbersWithoutAForcedNewline() {
+        for ((start, tail, expected) in listOf(Triple("1,", "200", "1,200"), Triple("￥", "１，２００", "¥1,200"))) {
+            val rows = listOf(qualityRow(start, 8, 8, 40), qualityRow(tail, 8, 32, 60))
+            val paragraph = groupParagraphs(rows).single()
+            val plan = planLiteSources(listOf(paragraph.source), chinese = true)
+            assertEquals(listOf(0, 1), paragraph.rows)
+            assertEquals(emptyList<String>(), plan.requests)
+            assertEquals(listOf(expected), plan.restore(emptyList()))
+        }
+    }
+
+    @Test fun outputNormalizesOnlyNumberFormattingAndNeverGluesSpaces() {
+        val rows = listOf(qualityRow("入場料", 8, 8, 80), qualityRow("￥９８０", 260, 8, 50),
+            qualityRow("０３－１２３４－５６７８", 8, 60, 120), qualityRow("１０：００", 8, 104, 120),
+            qualityRow("１ ２ ３", 8, 148, 120))
+        val plan = planLiteSources(groupParagraphs(rows).map(OcrParagraph::source), chinese = false)
+        assertEquals(listOf("入場料"), plan.requests)
+        assertEquals(listOf("Admission ¥980", "¥980", "03-1234-5678", "10:00", "1 2 3"),
+            plan.restore(listOf("Admission ￥９８０")))
+    }
+
+    @Test fun schemeLessUrlKeepsItsQueryAndFragmentEvenAfterLatinText() {
+        val url = "www.example.com/path?x=1&y=two#section"
+        val plan = planLiteText(listOf("詳しくは See $url を参照。"), chinese = false)
+        assertEquals(listOf("詳しくは", "を参照。"), plan.requests)
+        assertEquals(listOf("Details See $url here."), plan.restore(listOf("Details", "here.")))
     }
 
     @Test fun typedTextUsesBlankLinesRatherThanSingleLineBreaksAsParagraphBoundaries() {

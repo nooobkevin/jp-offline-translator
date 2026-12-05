@@ -8,10 +8,15 @@ import org.junit.runners.Parameterized
 @RunWith(Parameterized::class)
 class RoundNineParagraphTest(private val heading: String, private val label: String) {
     @Test fun labelsStaySeparateAtComparableOrIncreasingWidths() {
-        for ((firstWidth, nextWidth) in listOf(120 to 110, 70 to 100)) {
-            val lines = listOf(qualityRow(heading, 8, 8, firstWidth), qualityRow(label, 8, 32, nextWidth))
-            assertEquals("$firstWidth → $nextWidth", listOf(listOf(0), listOf(1)), groupParagraphs(lines).map { it.rows })
+        fun check(firstWidth: Int, nextWidth: Int, height: Int) {
+            val lines = listOf(qualityRow(heading, 8, 8, firstWidth, height),
+                qualityRow(label, 8, 8 + height + height / 5, nextWidth, height))
+            assertEquals("$firstWidth → $nextWidth at height $height",
+                listOf(listOf(0), listOf(1)), groupParagraphs(lines).map { it.rows })
         }
+        check(120, 110, 20)
+        check(70, 100, 20)
+        for (height in listOf(12, 20, 40)) check(heading.length * height, label.length * height, height)
     }
 
     companion object {

@@ -34,7 +34,7 @@ internal val syntheticQualityCases = listOf(
         qualityRow("禁煙", 12, 34, 93), qualityRow("NO SMOKING", 240, 35, 132),
         qualityRow("定休日", 12, 58, 95), qualityRow("Monday", 240, 58, 120),
     ), listOf(listOf(0), listOf(1), listOf(2), listOf(3), listOf(4), listOf(5)), emptyList(),
-        listOf("前台", "Guest Services", "禁止吸烟", "NO SMOKING", "公休日", "Monday")),
+        listOf("接待处", "Guest Services", "禁止吸烟", "NO SMOKING", "固定休息日", "Monday")),
     SyntheticQualityCase("ocr_repair", listOf(
         qualityRow("2 O 9号室", 12, 10, 165, block = 1),
         qualityRow("営業時間：１０：００～１８：００", 12, 60, 190, block = 2),

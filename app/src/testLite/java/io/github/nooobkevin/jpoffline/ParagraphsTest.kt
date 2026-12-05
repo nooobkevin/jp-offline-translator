@@ -10,10 +10,15 @@ class ParagraphsTest {
         return OcrLine(text, left, top, top + height, rect.quad(), block)
     }
 
-    private fun assertWrapped(first: String, second: String, tailWidth: Int = 120) {
-        val paragraph = groupParagraphs(listOf(row(first, 10, 10, 120), row(second, 10, 34, tailWidth))).single()
+    private fun assertWrapped(first: String, second: String, tailWidth: Int = 120, columnWidth: Int? = null) {
+        val source = listOf(row(first, 10, 34, 120), row(second, 10, 58, tailWidth))
+        val witness = columnWidth?.let { row("展示の案内です。", 10, 10, it) }
+        val groups = groupParagraphs(listOfNotNull(witness) + source)
+        val paragraph = if (witness == null) groups.single() else {
+            assertEquals(listOf(listOf(0), listOf(1, 2)), groups.map(OcrParagraph::rows))
+            groups.last()
+        }
         assertEquals(normalizeJapaneseOcr(first + second), paragraph.line.text)
-        assertEquals(listOf(0, 1), paragraph.rows)
     }
 
     @Test fun wrapsCapacityCounter() = assertWrapped("定員は20", "名です")
@@ -22,16 +27,31 @@ class ParagraphsTest {
 
     @Test fun wrapsTimeBeforeMinutesSeparator() = assertWrapped("営業時間は10", ":30")
 
-    @Test fun wrapsMuseumName() = assertWrapped("東京国立", "博物館", tailWidth = 90)
+    @Test fun wrapsMuseumName() = assertWrapped("東京国立", "博物館", tailWidth = 90, columnWidth = 132)
 
-    @Test fun wrapsInquiriesDesk() = assertWrapped("お問い合わせ", "受付", tailWidth = 48)
+    @Test fun wrapsInquiriesDesk() = assertWrapped("お問い合わせ", "受付", tailWidth = 48, columnWidth = 128)
 
     @Test fun compoundWrapsAreNotTiedToSpecificNamesOrLabels() {
-        assertWrapped("京都国立", "博物館", tailWidth = 90)
-        assertWrapped("国立科学", "博物館", tailWidth = 90)
-        assertWrapped("京都国立", "植物園", tailWidth = 90)
-        assertWrapped("チケット", "受付", tailWidth = 60)
-        assertWrapped("オンライン", "予約", tailWidth = 48)
+        assertWrapped("京都市立", "美術館", tailWidth = 90, columnWidth = 130)
+        assertWrapped("国立科学", "博物館", tailWidth = 90, columnWidth = 120)
+        assertWrapped("京都国立", "植物園", tailWidth = 90, columnWidth = 120)
+        assertWrapped("チケット", "受付", tailWidth = 60, columnWidth = 120)
+        assertWrapped("オンライン", "予約", tailWidth = 48, columnWidth = 120)
+    }
+
+    @Test fun compoundWrapCannotUseThePairOrAnotherColumnAsItsEdge() {
+        val pair = listOf(row("東京国立", 10, 34, 120), row("博物館", 10, 58, 90))
+        assertSeparateRows(pair)
+        assertSeparateRows(listOf(row("展示の案内です。", 10, 10, 190)) + pair)
+        assertSeparateRows(listOf(row("展示の案内です。", 210, 10, 120)) + pair)
+        assertSeparateRows(listOf(row("展示の案内です。", 10, 10, 120, block = 1)) + pair)
+    }
+
+    @Test fun narrowDirectoryColumnsRemainFourSeparateRows() {
+        val rows = listOf(row("公共施設", 8, 8, 80), row("宿泊施設", 200, 8, 80, block = 1),
+            row("図書館", 8, 32, 60), row("美術館", 200, 32, 60, block = 1))
+        assertSeparateRows(rows)
+        assertSeparateRows(rows.map { it.copy(block = 0) })
     }
 
     @Test fun compoundHeuristicDoesNotJoinAHeadingToAnAdjacentLabel() {

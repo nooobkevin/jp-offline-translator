@@ -82,7 +82,22 @@ private fun ImageRect.union(other: ImageRect) = ImageRect(
     minOf(left, other.left), minOf(top, other.top), maxOf(right, other.right), maxOf(bottom, other.bottom),
 )
 
-private fun appendable(first: ParagraphRow, last: ParagraphRow, next: ParagraphRow): Boolean {
+private fun fillsColumn(last: ParagraphRow, next: ParagraphRow, blockRows: List<ParagraphRow>): Boolean {
+    val previous = last.logical ?: return false
+    val font = previous.size.height
+    val columnRight = blockRows.asSequence().filter { row ->
+        row.index != last.index && row.index != next.index && row.vertical == last.vertical &&
+            row.script == RowScript.Japanese && !shortLabel(row.line.text) &&
+            !listPrefix.containsMatchIn(row.line.text) && !labeledValue.containsMatchIn(row.line.text)
+    }.mapNotNull(ParagraphRow::logical).filter { box ->
+        abs(box.left - previous.left) <= font * .30f &&
+            abs(box.top - previous.top) in (font * .75f)..(font * 4f) &&
+            box.size.height in (font * .75f)..(font * 1.33f)
+    }.maxOfOrNull(ImageRect::right) ?: return false
+    return abs(previous.right - columnRight) <= font * .75f
+}
+
+private fun appendable(first: ParagraphRow, last: ParagraphRow, next: ParagraphRow, blockRows: List<ParagraphRow>): Boolean {
     if (last.vertical != next.vertical) return false
     val crossBlock = last.line.block == null || last.line.block != next.line.block
     if (crossBlock && (last.script != RowScript.Japanese || next.script != RowScript.Japanese || last.vertical)) return false
@@ -117,7 +132,7 @@ private fun appendable(first: ParagraphRow, last: ParagraphRow, next: ParagraphR
     if (last.script != RowScript.Japanese || next.script != RowScript.Japanese) return false
     if (compoundContinuation(before, after)) {
         return gap in 0f..(font * .45f) && abs(current.left - previous.left) <= font * .30f &&
-            current.size.width <= previous.size.width * .80f
+            current.size.width <= previous.size.width * .80f && fillsColumn(last, next, blockRows)
     }
     return columnFragment || !shortLabel(before) || !shortLabel(after)
 }
@@ -156,11 +171,12 @@ internal fun groupParagraphs(lines: List<OcrLine>): List<OcrParagraph> {
         val vertical = box != null && box.size.height >= box.size.width * 1.55f && text.count(Char::isJapanese) >= 2
         ParagraphRow(index, line.copy(text = text), box, vertical, script)
     }
+    val blockRows = rows.groupBy { it.line.block }
     fun group(bands: List<List<ParagraphRow>>, keepSeparate: Set<Int> = emptySet(), columns: Boolean = false): List<OcrParagraph> {
         val groups = mutableListOf<MutableList<ParagraphRow>>()
         fun canJoin(group: List<ParagraphRow>, row: ParagraphRow): Boolean =
             group.size < 8 && row.index !in keepSeparate && group.last().index !in keepSeparate &&
-                appendable(group.first(), group.last(), row) &&
+                appendable(group.first(), group.last(), row, blockRows[row.line.block].orEmpty()) &&
                 group.sumOf { it.line.text.length } + row.line.text.length <= 640
         var precedingBand = emptyList<MutableList<ParagraphRow>>()
         var olderBand = emptyList<MutableList<ParagraphRow>>()
@@ -198,13 +214,9 @@ internal fun groupParagraphs(lines: List<OcrLine>): List<OcrParagraph> {
             val text = members.map { it.line.text }.reduce { before, after ->
                 before + rowSeparator(before, after) + after
             }
-            val source = if (members.all { it.script == RowScript.Other }) {
-                LiteTextSource(members.joinToString("\n") { lines[it.index].text })
-            } else {
-                members.zipWithNext().fold(lines[first.index].liteTextSource(trim = true)) { input, (previous, next) ->
-                    input.join(lines[next.index].liteTextSource(trim = true),
-                        rowSeparator(previous.line.text, next.line.text))
-                }
+            val source = members.zipWithNext().fold(lines[first.index].liteTextSource(trim = true)) { input, (previous, next) ->
+                input.join(lines[next.index].liteTextSource(trim = true),
+                    rowSeparator(previous.line.text, next.line.text))
             }
             val box = members.mapNotNull(ParagraphRow::box).reduceOrNull(ImageRect::union)
             val line = if (box == null) first.line.copy(text = text) else first.line.copy(

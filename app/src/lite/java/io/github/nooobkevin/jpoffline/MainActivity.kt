@@ -234,7 +234,7 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
 internal fun TranslationHelp() {
     val uriHandler = LocalUriHandler.current
     Text("Google Translate powers automatic translation in JP Offline Lite. Some signage uses the app’s own glossary.")
-    TextButton(onClick = { uriHandler.openUri("https://cloud.google.com/translate") }) {
+    TextButton(onClick = { runCatching { uriHandler.openUri("https://cloud.google.com/translate") } }) {
         Text("Google Cloud Translation")
     }
     Text("THIS SERVICE MAY CONTAIN TRANSLATIONS POWERED BY GOOGLE. GOOGLE DISCLAIMS ALL WARRANTIES " +

@@ -31,6 +31,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -134,6 +135,18 @@ internal fun overlayBackgrounds(image: OcrImage) =
 
 internal data class OverlayLabel(val box: OverlayLineBox, val text: String, val background: Int)
 
+private fun memoizeOverlayLayout(layout: (Float) -> List<PreparedOverlay>): (Float) -> List<PreparedOverlay> {
+    var lastFloor = Float.NaN
+    var overlays = emptyList<PreparedOverlay>()
+    return { floor ->
+        if (floor != lastFloor) {
+            overlays = layout(floor)
+            lastFloor = floor
+        }
+        overlays
+    }
+}
+
 @Composable
 internal fun OverlayPreview(
     bitmap: Bitmap,
@@ -151,9 +164,11 @@ internal fun OverlayPreview(
     if (bitmap.isRecycled) return
     val image = bitmap.imageSize
     val saveTransform = layoutFrozen != null
+    val frozenLayout = remember(bitmap, layoutFrozen) { layoutFrozen?.let(::memoizeOverlayLayout) }
     val zoomState = if (!saveTransform) remember { mutableFloatStateOf(1f) }
         else rememberSaveable { mutableFloatStateOf(1f) }
     var zoom by zoomState
+    val layoutZoom by remember(zoomState) { derivedStateOf { frozenLayoutZoom(zoom) } }
     val panXState = if (!saveTransform) remember { mutableFloatStateOf(0f) }
         else rememberSaveable { mutableFloatStateOf(0f) }
     val panYState = if (!saveTransform) remember { mutableFloatStateOf(0f) }
@@ -228,7 +243,7 @@ internal fun OverlayPreview(
                 val background = Paint(Paint.ANTI_ALIAS_FLAG)
                 val scale = fitScale(view)
                 val overlays = if (!showOverlay || scale <= 0f) emptyList()
-                    else layoutFrozen?.invoke(11.sp.toPx() / (scale * zoom)) ?: labels.map(::prepareOverlay)
+                    else frozenLayout?.invoke(11.sp.toPx() / (scale * layoutZoom)) ?: labels.map(::prepareOverlay)
                 val selectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = selectionColor
                     style = Paint.Style.STROKE

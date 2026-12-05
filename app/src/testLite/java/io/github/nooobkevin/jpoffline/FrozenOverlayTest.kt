@@ -17,6 +17,18 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [35], manifest = Config.NONE)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class FrozenOverlayTest {
+    @Test fun frozenLayoutUsesQuarterZoomBucketsWithoutUndersizingText() {
+        assertEquals(1f, frozenLayoutZoom(1f), .001f)
+        assertEquals(1f, frozenLayoutZoom(1.24f), .001f)
+        assertEquals(1.25f, frozenLayoutZoom(1.25f), .001f)
+        assertEquals(1.25f, frozenLayoutZoom(1.49f), .001f)
+        assertEquals(8f, frozenLayoutZoom(8f), .001f)
+        for (step in 100..800) {
+            val zoom = step / 100f
+            assertTrue(frozenLayoutZoom(zoom) <= zoom)
+        }
+    }
+
     @Test fun tinyBoxExpandsAndEllipsizesAtFontFloorWithoutCoveringOtherRows() {
         val frame = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)
         val quad = ImageRect(20f, 35f, 50f, 43f).quad()
