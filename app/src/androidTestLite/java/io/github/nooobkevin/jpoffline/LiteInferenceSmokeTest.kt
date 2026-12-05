@@ -62,6 +62,7 @@ class LiteInferenceSmokeTest {
                 val lines = withTimeout(120_000L) { recognizeJapanese(bitmap, recognizer, wholeBlocks = false) }
                 val ocrDone = SystemClock.elapsedRealtime()
                 val paragraphs = groupParagraphs(lines)
+                val plan = planLiteText(paragraphs.map { it.line.text }, target == LiteTarget.Chinese)
                 val grouped = SystemClock.elapsedRealtime()
                 report("trial" to trial.toLong(), "line_count" to lines.size.toLong(),
                     "paragraph_count" to paragraphs.size.toLong(), "ocr_ms" to ocrDone - start,
@@ -69,7 +70,7 @@ class LiteInferenceSmokeTest {
                 assertTrue("Synthetic Japanese OCR returned no lines", paragraphs.isNotEmpty())
                 val translation = if (!ready) null else withTimeoutOrNull(120_000L) {
                     try {
-                        engine.translateInstalled(LiteInput(target, paragraphs.map { it.line.text }))
+                        engine.translatePrepared(target, plan)
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Exception) {
@@ -78,9 +79,10 @@ class LiteInferenceSmokeTest {
                     }
                 }
                 val translated = SystemClock.elapsedRealtimeNanos()
-                val rows = mapParagraphRows(lines, paragraphs, translation?.lines ?: paragraphs.map { "星见图书馆开放至下午六点。" })
+                val rows = mapLiteRows(lines, paragraphs, plan,
+                    translation?.lines ?: plan.restore(plan.requests.map { "星见图书馆开放至下午六点。" }))
                 val mapped = SystemClock.elapsedRealtimeNanos()
-                val prepared = prepareFrozenRows(OcrImage(bitmap, lines), rows)
+                val prepared = prepareFrozenRows(OcrImage(bitmap, lines), rows)?.layout(11f).orEmpty()
                 val preparedAt = SystemClock.elapsedRealtimeNanos()
                 val rendered = Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
                 try {

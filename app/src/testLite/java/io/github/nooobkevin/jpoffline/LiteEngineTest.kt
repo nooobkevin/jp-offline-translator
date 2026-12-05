@@ -76,6 +76,19 @@ class LiteEngineTest {
         assertEquals(emptyList<LanguagePack>(), backend.downloads)
     }
 
+    @Test fun preparedTranslationNeverSendsProtectedSpansOrLocalGlossaryToBackend() = runBlocking {
+        val backend = Backend()
+        val engine = MlKitEngine(backend)
+        val plan = planLiteText(listOf("情報 Café A-10", "清掃", "Information", "情報"), chinese = true)
+        assertEquals(listOf("translated:情報 Café A-10", "清洁", "Information", "translated:情報"),
+            engine.translatePrepared(LiteTarget.Chinese, plan).lines)
+        assertEquals(listOf("情報"), backend.translated)
+        val local = planLiteText(listOf("お名前", "Guest name"), chinese = true)
+        assertEquals(listOf("姓名", "Guest name"), engine.translatePrepared(LiteTarget.Chinese, local).lines)
+        assertEquals(listOf("情報"), backend.translated)
+        assertTrue(backend.downloads.isEmpty())
+    }
+
     @Test fun cancellingPackWorkDoesNotReportFailure() {
         val statuses = mutableListOf<PackStatus>()
         val backend = object : LiteBackend by Backend() {

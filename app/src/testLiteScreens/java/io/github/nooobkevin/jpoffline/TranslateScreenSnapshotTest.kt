@@ -8,6 +8,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
@@ -16,23 +17,26 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.test.assertIsEnabled
-import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pinch
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.dp
 import com.github.takahirom.roborazzi.captureRoboImage
 import java.io.File
 import kotlin.math.cos
 import kotlin.math.sin
-import kotlin.system.measureNanoTime
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -69,7 +73,7 @@ class TranslateScreenSnapshotTest {
         val groups = groupParagraphs(lines()).map(OcrParagraph::line)
         compose.setContent {
             LiteTheme {
-                LensScreen("✦ Detect language", "Chinese", result = false, shutterEnabled = true, flash = true,
+                LensScreen("Chinese", result = false, shutterEnabled = true,
                     liveEnabled = true, liveShowing = true, onLiveToggle = {}) { modifier ->
                     var viewport by remember { mutableStateOf(ImageSize(0f, 0f)) }
                     Box(modifier.background(Color(0xff202725)).onSizeChanged {
@@ -94,7 +98,13 @@ class TranslateScreenSnapshotTest {
             }
         }
         compose.onNodeWithContentDescription("Capture and translate").assertIsEnabled()
-        compose.onNodeWithText("Search").assertIsNotEnabled()
+        compose.onNodeWithText("Search").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Source language").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Turn flash on").assertDoesNotExist()
+        compose.onNodeWithText("Settings").performClick()
+        compose.onNodeWithText("下載離線語言包").assertIsEnabled()
+        compose.onNodeWithText("Last translation").assertDoesNotExist()
+        compose.onNodeWithText("下載離線語言包").performClick()
         compose.onNodeWithText("Live: on").assertIsEnabled()
         compose.onNodeWithTag("translate-screen").captureRoboImage(dir.resolve("live-overlay-host.png").absolutePath)
     }
@@ -103,16 +113,17 @@ class TranslateScreenSnapshotTest {
         val image = OcrImage(bitmap, lines())
         val paragraphs = groupParagraphs(image.lines)
         check(paragraphs.size == translated.size && paragraphs[1].rows.size == 2)
-        val labels = prepareFrozenRows(image, mapParagraphRows(image.lines, paragraphs, translated))
-        assertEquals(listOf(0, 1, 2, 3, 4), labels.map { it.label.box.index })
+        val labels = checkNotNull(prepareFrozenRows(image, mapParagraphRows(image.lines, paragraphs, translated)))
+        assertEquals(listOf(0, 1, 2, 3, 4), labels.overlays.map { it.label.box.index })
         val photo = LitePhoto(image, LiteTarget.Chinese, translated, labels, 1, paragraphs)
-        compose.setContent {
+        val restoration = StateRestorationTester(compose)
+        restoration.setContent {
             LiteTheme {
-                var original by remember { mutableStateOf(false) }
-                LensScreen("✦ Detect language", "Chinese", result = true, translated = true, history = true,
-                    status = "SIMULATED TRANSLATION", showingOriginal = original,
-                    onToggleOriginal = { original = !original }) { modifier ->
-                    FrozenPhoto(photo, modifier, showTranslation = !original)
+                var translated by rememberPhotoTranslation(photo.id)
+                LensScreen("Chinese", result = true, translated = true, history = true,
+                    status = "SIMULATED TRANSLATION", showingOriginal = !translated,
+                    onToggleOriginal = { translated = !translated }) { modifier ->
+                    FrozenPhoto(photo, modifier, showTranslation = translated)
                 }
             }
         }
@@ -120,13 +131,14 @@ class TranslateScreenSnapshotTest {
         compose.onNodeWithText("Share").assertIsEnabled()
         compose.onNodeWithTag("translate-screen").captureRoboImage(dir.resolve("paragraph-result-host.png").absolutePath)
         compose.onNodeWithText("Original").performClick()
+        restoration.emulateSavedInstanceStateRestore()
         compose.onNodeWithContentDescription("Original image").assertIsEnabled()
         compose.onNodeWithTag("translate-screen").captureRoboImage(dir.resolve("frozen-original-host.png").absolutePath)
         compose.onNodeWithText("Translation").performClick()
         compose.onNodeWithContentDescription("Image with translation overlay").assertIsEnabled()
     }
 
-    @Test fun rotatedFrozenOverlayAndHostStageTimings() {
+    @Test fun rotatedFrozenOverlay() {
         val source = bitmap
         val frame = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
         val center = ImagePoint(frame.width / 2f, frame.height / 2f)
@@ -149,27 +161,14 @@ class TranslateScreenSnapshotTest {
         val image = OcrImage(frame, rotatedRows)
         val paragraphs = groupParagraphs(originalRows)
         val rows = mapParagraphRows(rotatedRows, paragraphs, translated)
-        val labels = prepareFrozenRows(image, rows)
-
-        val drawing = Canvas(Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888))
-        val paint = Paint()
-        fun report(name: String, work: () -> Unit) {
-            repeat(40) { work() }
-            val times = List(101) { measureNanoTime(work) }.sorted()
-            println("frozen_host_${name}_p50_us=${times[50] / 1_000} p95_us=${times[95] / 1_000}")
-        }
-        report("grouping") { groupParagraphs(originalRows) }
-        report("row_mapping") { mapParagraphRows(rotatedRows, paragraphs, translated) }
-        report("overlay_prep") { prepareFrozenRows(image, rows) }
-        report("overlay_draw") { labels.forEach { drawing.drawPreparedOverlay(it, paint) } }
-
-        val placement = checkNotNull(labels.first().placement)
+        val labels = checkNotNull(prepareFrozenRows(image, rows))
+        val placement = labels.overlays.first().placement
         val edge = floatArrayOf(0f, 0f, placement.size.width, 0f)
         placement.transform.mapPoints(edge)
         assertTrue(edge[2] > edge[0] && edge[3] > edge[1])
         val tall = ImageRect(300f, 300f, 332f, 520f).quad()
         val vertical = checkNotNull(prepareFrozenOverlay(frame, 0, tall, "入口在右侧。"))
-        val verticalPlacement = checkNotNull(vertical.placement)
+        val verticalPlacement = vertical.placement
         val verticalEdge = floatArrayOf(0f, 0f, verticalPlacement.size.width, 0f)
         verticalPlacement.transform.mapPoints(verticalEdge)
         assertEquals(220f, verticalEdge[3] - verticalEdge[1], .1f)
@@ -177,12 +176,68 @@ class TranslateScreenSnapshotTest {
         val photo = LitePhoto(image, LiteTarget.Chinese, translated, labels, 1, paragraphs)
         compose.setContent {
             LiteTheme {
-                LensScreen("✦ Detect language", "Chinese", result = true, translated = true,
+                LensScreen("Chinese", result = true, translated = true,
                     status = "SIMULATED TRANSLATION · ROTATED SYNTHETIC SIGN") { modifier ->
                     FrozenPhoto(photo, modifier)
                 }
             }
         }
         compose.onNodeWithTag("translate-screen").captureRoboImage(dir.resolve("frozen-rotated-host.png").absolutePath)
+    }
+
+    @Test fun bilingualSheetLeavesEnglishPixelsAlone() {
+        val frame = checkNotNull(BitmapFactory.decodeFile(dir.resolve("synthetic-bilingual.png").absolutePath))
+        val lines = listOf(
+            qualityRow("植物温室は今週末まで", 70, 234, 430, 50, 1),
+            qualityRow("Weekend tour", 622, 234, 345, 50),
+            qualityRow("公開しています。", 70, 296, 365, 50, 2),
+            qualityRow("Meet by the fountain.", 622, 296, 455, 50),
+            qualityRow("受付", 70, 445, 440, 52, 3),
+            qualityRow("Guest Services", 622, 445, 335, 52, 3),
+        )
+        val groups = groupParagraphs(lines)
+        val plan = planLiteText(groups.map { it.line.text }, chinese = true)
+        assertEquals(listOf("植物温室は今週末まで公開しています。"), plan.requests)
+        val output = plan.restore(listOf("植物温室开放至本周末。"))
+        assertEquals(listOf("Weekend tour", "Meet by the fountain.", "Guest Services"), output.filter { it.rowScript() == RowScript.Latin })
+        val image = OcrImage(frame, lines)
+        val labels = checkNotNull(prepareFrozenRows(image, mapLiteRows(lines, groups, plan, output)))
+        assertEquals(listOf(0, 2, 4), labels.overlays.map { it.label.box.index })
+        val photo = LitePhoto(image, LiteTarget.Chinese, output, labels, 1, groups)
+        compose.setContent {
+            LiteTheme {
+                LensScreen("Chinese", result = true, translated = true, status = "SIMULATED TRANSLATION · BILINGUAL SHEET") {
+                    modifier -> FrozenPhoto(photo, modifier)
+                }
+            }
+        }
+        compose.onNodeWithTag("translate-screen").captureRoboImage(dir.resolve("bilingual-result-host.png").absolutePath)
+    }
+
+    @Test fun frozenZoomAndPanRestoreWithTheSamePhoto() {
+        val frame = Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888)
+        var viewport: ImageRect? = null
+        val restoration = StateRestorationTester(compose)
+        restoration.setContent {
+            LiteTheme {
+                OverlayPreview(frame, emptyList(), false, null, { viewport = it },
+                    Modifier.size(200.dp), layoutFrozen = { emptyList() }) {}
+            }
+        }
+        val fit = compose.runOnIdle { checkNotNull(viewport) }
+        val photo = compose.onNodeWithContentDescription("Original image")
+        photo.performTouchInput {
+            pinch(center - Offset(width * .12f, 0f), center - Offset(width * .42f, 0f),
+                center + Offset(width * .12f, 0f), center + Offset(width * .42f, 0f))
+        }
+        val zoomed = compose.runOnIdle { checkNotNull(viewport) }
+        assertTrue(zoomed.size.width < fit.size.width)
+        photo.performTouchInput { swipe(center, center + Offset(width * .19f, 0f)) }
+        val panned = compose.runOnIdle { checkNotNull(viewport) }
+        assertTrue(panned.left < zoomed.left)
+        restoration.emulateSavedInstanceStateRestore()
+        val restored = compose.runOnIdle { checkNotNull(viewport) }
+        assertEquals(panned.left, restored.left, .01f)
+        assertEquals(panned.size.width, restored.size.width, .01f)
     }
 }

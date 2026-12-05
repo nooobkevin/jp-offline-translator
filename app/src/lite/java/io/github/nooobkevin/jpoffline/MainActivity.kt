@@ -90,7 +90,7 @@ internal fun LiteTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xffa8c7fa)), content = content)
 }
 
-private enum class Panel { Packs, Tools, Source, Target, Text }
+private enum class Panel { Packs, Tools, Target, Text }
 
 @Composable
 private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
@@ -103,7 +103,7 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
     var panel by rememberSaveable { mutableStateOf<Panel?>(null) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { cameraGranted = it }
     val photo = state.photo
-    var showTranslation by remember(photo?.image?.bitmap) { mutableStateOf(true) }
+    var showTranslation by rememberPhotoTranslation(photo?.id)
     val live = photo == null
     val clipboard = context.getSystemService(ClipboardManager::class.java)
     val fullText = photo?.translated?.joinToString("\n").orEmpty()
@@ -118,12 +118,12 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
     val controls: @Composable (CameraControls?, @Composable (Modifier) -> Unit) -> Unit = { camera, preview ->
         if (camera?.ready == true && !state.busy) SideEffect { model.startWarmup(opened, previewReady = true) }
         LensScreen(
-            source = state.source.label,
             target = state.target.cameraLabel,
             result = !live,
             shutterEnabled = camera?.ready == true && !state.busy,
             galleryEnabled = !state.busy && camera?.capturing != true,
             translated = fullText.isNotBlank(),
+            hasOverlay = photo?.prepared?.overlays?.isNotEmpty() == true,
             showingOriginal = !showTranslation,
             history = state.hasHistory && !state.busy,
             flash = camera?.torchAvailable == true,
@@ -138,7 +138,6 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
             onBack = back,
             onHistory = model::showHistory,
             onTorch = { camera?.toggleTorch?.invoke() },
-            onSource = { panel = Panel.Source },
             onTarget = { panel = Panel.Target },
             onPacks = { panel = Panel.Packs },
             onBenchmark = { showTranslation = true; panel = Panel.Tools },
@@ -193,12 +192,6 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
         }
     }
     when (panel) {
-        Panel.Source -> ToolsDialog("Source language", { panel = null }) {
-            Text("Lite detects Japanese text only. Both options use offline Japanese OCR.")
-            LiteSource.entries.forEach { option ->
-                TextButton(onClick = { model.source(option); panel = null }) { Text(option.label) }
-            }
-        }
         Panel.Target -> ToolsDialog("Translate to", { panel = null }) {
             LiteTarget.entries.forEach { option ->
                 TextButton(enabled = !state.busy, onClick = { model.target(option); panel = null }) {
@@ -235,6 +228,9 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
 }
 
 @Composable
+internal fun rememberPhotoTranslation(id: Long?) = key(id) { rememberSaveable { mutableStateOf(true) } }
+
+@Composable
 internal fun FrozenPhoto(
     photo: LitePhoto,
     modifier: Modifier,
@@ -242,12 +238,12 @@ internal fun FrozenPhoto(
     onPhotoDrawn: () -> Unit = {},
     onOverlayDrawn: () -> Unit = {},
 ) {
-    key(photo.image.bitmap) {
-        val prepared = if (showTranslation) photo.prepared else emptyList()
-        val labels = remember(prepared) { prepared.map(PreparedOverlay::label) }
+    key(photo.id) {
+        val prepared = photo.prepared
+        val layout = remember(prepared) { { minimum: Float -> prepared?.layout(minimum).orEmpty() } }
         OverlayPreview(
-            photo.image.bitmap, labels, labels.isNotEmpty(), null, {}, modifier,
-            photo.token, prepared, onPhotoDrawn, onOverlayDrawn,
+            photo.image.bitmap, emptyList(), showTranslation && prepared?.overlays?.isNotEmpty() == true,
+            null, {}, modifier, photo.token, layout, onPhotoDrawn, onOverlayDrawn,
         ) {}
     }
 }

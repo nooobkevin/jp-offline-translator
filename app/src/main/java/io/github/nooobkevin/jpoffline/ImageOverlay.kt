@@ -52,6 +52,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.graphics.withSave
 import kotlin.math.abs
 
@@ -127,7 +128,7 @@ internal fun ImageOverlay(
 }
 
 internal fun overlayBackgrounds(image: OcrImage) =
-    layoutLineBoxes(image.lines.map { it.region }, image.bitmap.imageSize).map { box ->
+    if (image.bitmap.isRecycled) emptyList() else layoutLineBoxes(image.lines.map { it.region }, image.bitmap.imageSize).map { box ->
         box to sampleLineBackground(box.bounds, image.bitmap.width, image.bitmap.height, image.bitmap::getPixel)
     }
 
@@ -142,34 +143,55 @@ internal fun OverlayPreview(
     onViewport: (ImageRect?) -> Unit,
     modifier: Modifier = Modifier.fillMaxWidth().height(340.dp),
     drawToken: Long = 0,
-    prepared: List<PreparedOverlay>? = null,
+    layoutFrozen: ((Float) -> List<PreparedOverlay>)? = null,
     onPhotoDrawn: () -> Unit = {},
     onOverlayDrawn: () -> Unit = {},
     onTap: (Int) -> Unit,
 ) {
-    var zoom by remember { mutableFloatStateOf(1f) }
-    var pan by remember { mutableStateOf(Offset.Zero) }
+    if (bitmap.isRecycled) return
+    val image = bitmap.imageSize
+    val saveTransform = layoutFrozen != null
+    val zoomState = if (!saveTransform) remember { mutableFloatStateOf(1f) }
+        else rememberSaveable { mutableFloatStateOf(1f) }
+    var zoom by zoomState
+    val panXState = if (!saveTransform) remember { mutableFloatStateOf(0f) }
+        else rememberSaveable { mutableFloatStateOf(0f) }
+    val panYState = if (!saveTransform) remember { mutableFloatStateOf(0f) }
+        else rememberSaveable { mutableFloatStateOf(0f) }
+    var panX by panXState
+    var panY by panYState
     var viewport by remember { mutableStateOf(IntSize.Zero) }
     val view = ImageSize(viewport.width.toFloat(), viewport.height.toFloat())
-    val visible = fitImage(bitmap.imageSize, view, zoom).visibleRect(view, ImagePoint(pan.x, pan.y))
+    fun fitScale(view: ImageSize) = fitImage(image, view).scale
+    fun limits(view: ImageSize, zoom: Float) = fitImage(image, view, zoom).panLimits(view)
+    fun clampPan(candidate: ImagePoint, view: ImageSize, zoom: Float): ImagePoint {
+        val (maxX, maxY) = limits(view, zoom)
+        return ImagePoint(candidate.x.coerceIn(-maxX, maxX), candidate.y.coerceIn(-maxY, maxY))
+    }
+    fun panScale(view: ImageSize) = if (saveTransform) fitScale(view) else 1f
+    fun pan(view: ImageSize, zoom: Float): ImagePoint {
+        val scale = panScale(view)
+        return clampPan(ImagePoint(panX * scale, panY * scale), view, zoom)
+    }
+    val visible = fitImage(image, view, zoom).visibleRect(view, pan(view, zoom))
     SideEffect { onViewport(visible) }
-    fun panLimits(scale: Float): ImagePoint {
-        val view = ImageSize(viewport.width.toFloat(), viewport.height.toFloat())
-        return fitImage(bitmap.imageSize, view, scale).panLimits(view)
-    }
-    fun clampPan(candidate: Offset, scale: Float): Offset {
-        val (maxX, maxY) = panLimits(scale)
-        return Offset(candidate.x.coerceIn(-maxX, maxX), candidate.y.coerceIn(-maxY, maxY))
-    }
     val gestures = rememberTransformableState { zoomChange, panChange, _ ->
         val next = (zoom * zoomChange).coerceIn(1f, 8f)
-        pan = clampPan(pan * (next / zoom) + panChange, next)
+        val view = ImageSize(viewport.width.toFloat(), viewport.height.toFloat())
+        val previous = pan(view, zoom)
+        val scale = panScale(view)
+        val adjusted = clampPan(ImagePoint(previous.x * next / zoom + panChange.x,
+            previous.y * next / zoom + panChange.y), view, next)
+        if (scale > 0) {
+            panX = adjusted.x / scale
+            panY = adjusted.y / scale
+        }
         zoom = next
     }
     val hitTest by rememberUpdatedState<(Offset) -> Unit> { tap ->
         val view = ImageSize(viewport.width.toFloat(), viewport.height.toFloat())
-        val fit = fitImage(bitmap.imageSize, view, zoom)
-        hitOverlayLine(labels.map { it.box }, fit, ImagePoint(pan.x, pan.y), ImagePoint(tap.x, tap.y))?.let(onTap)
+        val fit = fitImage(image, view, zoom)
+        hitOverlayLine(labels.map { it.box }, fit, pan(view, zoom), ImagePoint(tap.x, tap.y))?.let(onTap)
     }
     val selectionColor = MaterialTheme.colorScheme.primary.toArgb()
     val firstDraw = remember(drawToken) { java.util.concurrent.atomic.AtomicBoolean(false) }
@@ -181,12 +203,18 @@ internal fun OverlayPreview(
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .onSizeChanged {
                 viewport = it
-                pan = clampPan(pan, zoom)
+                if (!saveTransform) {
+                    val view = ImageSize(it.width.toFloat(), it.height.toFloat())
+                    val clamped = pan(view, zoom)
+                    panX = clamped.x
+                    panY = clamped.y
+                }
             }
             .transformable(
                 gestures,
                 canPan = { delta ->
-                    val (maxX, maxY) = panLimits(zoom)
+                    val view = ImageSize(viewport.width.toFloat(), viewport.height.toFloat())
+                    val (maxX, maxY) = limits(view, zoom)
                     if (abs(delta.x) > abs(delta.y)) maxX > 0.5f else maxY > 0.5f
                 },
                 lockRotationOnZoomPan = true,
@@ -195,16 +223,20 @@ internal fun OverlayPreview(
             .semantics { contentDescription = if (showOverlay) "Image with translation overlay" else "Original image" }
             .drawWithCache {
                 val view = ImageSize(size.width, size.height)
-                val imageRect = RectF(0f, 0f, bitmap.width.toFloat(), bitmap.height.toFloat())
+                val imageRect = RectF(0f, 0f, image.width, image.height)
                 val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-                val background = Paint()
-                val overlays = prepared ?: labels.map(::prepareOverlay)
+                val background = Paint(Paint.ANTI_ALIAS_FLAG)
+                val scale = fitScale(view)
+                val overlays = if (!showOverlay || scale <= 0f) emptyList()
+                    else layoutFrozen?.invoke(11.sp.toPx() / scale) ?: labels.map(::prepareOverlay)
                 val selectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = selectionColor
                     style = Paint.Style.STROKE
                 }
                 onDrawBehind {
-                    val fit = fitImage(bitmap.imageSize, view, zoom)
+                    if (bitmap.isRecycled) return@onDrawBehind
+                    val fit = fitImage(image, view, zoom)
+                    val pan = pan(view, zoom)
                     val canvas = drawContext.canvas.nativeCanvas
                     canvas.withSave {
                         translate(fit.bounds.left + pan.x, fit.bounds.top + pan.y)
@@ -218,12 +250,11 @@ internal fun OverlayPreview(
                         }
                     }
                     if (firstPhotoDraw.compareAndSet(false, true)) notifyPhoto()
-                    if (showOverlay && firstDraw.compareAndSet(false, true)) notify()
+                    if (overlays.isNotEmpty() && firstDraw.compareAndSet(false, true)) notify()
                 }
             },
     )
 }
-
 internal data class PreparedOverlay(
     val label: OverlayLabel, val text: String, val ink: Paint, val baselineOffset: Float,
     val paragraph: android.text.StaticLayout? = null,
@@ -235,9 +266,11 @@ internal data class OverlayPlacement(val clip: Path, val transform: Matrix, val 
 internal fun android.graphics.Canvas.drawPreparedOverlay(overlay: PreparedOverlay, background: Paint) {
     val placement = overlay.placement
     if (placement != null) {
+        background.isAntiAlias = true
+        background.color = overlay.label.background
+        drawPath(placement.clip, background)
         withSave {
             clipPath(placement.clip)
-            drawColor(overlay.label.background)
             concat(placement.transform)
             val layout = checkNotNull(overlay.paragraph)
             translate(placement.size.width * .04f, (placement.size.height - layout.height) / 2f)

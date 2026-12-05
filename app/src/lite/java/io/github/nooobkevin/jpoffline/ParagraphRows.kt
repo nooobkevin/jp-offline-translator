@@ -6,6 +6,11 @@ import kotlin.math.abs
 
 internal data class TranslatedRow(val index: Int, val text: String)
 
+internal fun mapLiteRows(
+    source: List<OcrLine>, paragraphs: List<OcrParagraph>, plan: LiteTextPlan, translated: List<String>,
+): List<TranslatedRow> = mapParagraphRows(source, paragraphs,
+    translated.mapIndexed { index, text -> if (plan.hasTranslation(index)) text else "" })
+
 private fun String.splitsNumericToken(boundary: Int): Boolean {
     val before = getOrNull(boundary - 1) ?: return false
     val after = getOrNull(boundary) ?: return false

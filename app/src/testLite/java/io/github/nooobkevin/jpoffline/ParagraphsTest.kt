@@ -12,7 +12,7 @@ class ParagraphsTest {
 
     private fun assertWrapped(first: String, second: String) {
         val paragraph = groupParagraphs(listOf(row(first, 10, 10, 120), row(second, 10, 34, 120))).single()
-        assertEquals(first + second, paragraph.line.text)
+        assertEquals(normalizeJapaneseOcr(first + second), paragraph.line.text)
         assertEquals(listOf(0, 1), paragraph.rows)
     }
 
@@ -150,16 +150,15 @@ class ParagraphsTest {
 
     @Test fun pricesQuantitiesTimesAndPhoneNumbersKeepTheirCharacters() {
         val cases = listOf(
-            Triple("価格は￥1,", "280円です", "価格は￥1,280円です"),
-            Triple("営業時間09:", "30～18:00", "営業時間09:30～18:00"),
+            Triple("価格は￥1,", "280円です", "価格は¥1,280円です"),
+            Triple("営業時間09:", "30～18:00", "営業時間09:30~18:00"),
             Triple("電話03-1234-", "5678へ", "電話03-1234-5678へ"),
             Triple("内容量は500", "mLです", "内容量は500mLです"),
-            Triple("Open", "Gallery", "Open Gallery"),
         )
         for ((first, next, expected) in cases) {
             assertEquals(expected, groupParagraphs(listOf(row(first, 8, 8, 100), row(next, 8, 32, 90))).single().line.text)
         }
-        assertEquals(listOf("120円", "300円", "内線：9"), groupParagraphs(listOf(
+        assertEquals(listOf("120円", "300円", "内線:9"), groupParagraphs(listOf(
             row("120円", 8, 8, 100), row("300円", 8, 32, 100), row("内線：g", 8, 56, 90, block = 1),
         )).map { it.line.text })
     }
@@ -200,11 +199,11 @@ class ParagraphsTest {
 
     @Test fun splitValuesJoinButCompleteStackedValuesDoNot() {
         val cases = listOf(
-            Triple("合計 ¥1,", "280（税込）", "合計 ¥1,280（税込）"),
+            Triple("合計 ¥1,", "280（税込）", "合計 ¥1,280(税込)"),
             Triple("重さは3.", "5kgです", "重さは3.5kgです"),
             Triple("開始は10:", "30からです", "開始は10:30からです"),
             Triple("本日全品50", "%オフです", "本日全品50%オフです"),
-            Triple("価格は１，", "２８０円です", "価格は１，２８０円です"),
+            Triple("価格は１，", "２８０円です", "価格は1,280円です"),
         )
         for ((first, second, expected) in cases) {
             val result = groupParagraphs(listOf(row(first, 10, 10, 140), row(second, 10, 35, 110))).single()
@@ -217,14 +216,11 @@ class ParagraphsTest {
         ))
     }
 
-    @Test fun latinNumericWordBoundariesGetSpaces() {
-        val cases = listOf(
-            Triple("Open daily", "10:00-18:00", "Open daily 10:00-18:00"),
-            Triple("Total ¥1,280", "tax included", "Total ¥1,280 tax included"),
-        )
-        for ((first, second, expected) in cases) {
-            assertEquals(expected,
-                groupParagraphs(listOf(row(first, 10, 10, 140), row(second, 10, 35, 110))).single().line.text)
+    @Test fun latinAndNumericRowsKeepTheirOriginalBoxes() {
+        for ((first, second) in listOf(
+            "Open" to "Gallery", "Open daily" to "10:00-18:00", "Total ¥1,280" to "tax included",
+        )) {
+            assertSeparateRows(listOf(row(first, 10, 10, 140), row(second, 10, 35, 110)))
         }
     }
 
@@ -246,7 +242,7 @@ class ParagraphsTest {
     private fun assertSeparateRows(rows: List<OcrLine>, order: List<Int> = rows.indices.toList()) {
         val result = groupParagraphs(rows)
         assertEquals(order.map { listOf(it) }, result.map(OcrParagraph::rows))
-        assertEquals(order.map { rows[it].text }, result.map { it.line.text })
+        assertEquals(order.map { normalizeJapaneseOcr(rows[it].text) }, result.map { it.line.text })
         assertEquals(order.map { rows[it].region }, result.map { it.line.region })
         val translations = order.map { "译文$it" }
         assertEquals(order.zip(translations).map { (index, text) -> TranslatedRow(index, text) },

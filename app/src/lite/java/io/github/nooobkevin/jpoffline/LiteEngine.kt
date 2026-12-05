@@ -67,6 +67,12 @@ internal class MlKitEngine(private val backend: LiteBackend) : LiteEngine {
         val results = input.lines.map { outputs[it] ?: it }
         return LiteResult(results, (System.nanoTime() - start) / 1_000_000)
     }
+
+    suspend fun translatePrepared(target: LiteTarget, plan: LiteTextPlan): LiteResult {
+        val start = System.nanoTime()
+        val translated = if (plan.requests.isEmpty()) emptyList() else backend.translate(target, plan.requests)
+        return LiteResult(plan.restore(translated), (System.nanoTime() - start) / 1_000_000)
+    }
 }
 
 internal enum class LiteTrial(val code: Int, val label: String) {

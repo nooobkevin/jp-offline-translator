@@ -4,7 +4,9 @@ import kotlin.math.abs
 
 internal data class OcrParagraph(val line: OcrLine, val rows: List<Int>, val vertical: Boolean)
 
-private data class ParagraphRow(val index: Int, val line: OcrLine, val box: ImageRect?, val vertical: Boolean) {
+private data class ParagraphRow(
+    val index: Int, val line: OcrLine, val box: ImageRect?, val vertical: Boolean, val script: RowScript,
+) {
     val logical get() = box?.let {
         if (vertical) ImageRect(it.top, -it.right, it.bottom, -it.left) else it
     }
@@ -77,7 +79,9 @@ private fun ImageRect.union(other: ImageRect) = ImageRect(
 )
 
 private fun appendable(first: ParagraphRow, last: ParagraphRow, next: ParagraphRow): Boolean {
-    if (last.line.block == null || last.line.block != next.line.block || last.vertical != next.vertical) return false
+    if (last.vertical != next.vertical) return false
+    val crossBlock = last.line.block == null || last.line.block != next.line.block
+    if (crossBlock && (last.script != RowScript.Japanese || next.script != RowScript.Japanese || last.vertical)) return false
     val anchor = first.logical ?: return false
     val previous = last.logical ?: return false
     val current = next.logical ?: return false
@@ -95,11 +99,18 @@ private fun appendable(first: ParagraphRow, last: ParagraphRow, next: ParagraphR
     val before = last.line.text
     val after = next.line.text
     if (before.last() in terminal || listPrefix.containsMatchIn(after) || labeledValue.containsMatchIn(after)) return false
+    if (crossBlock) return gap in 0f..(font * .45f) &&
+        abs(current.left - anchor.left) <= font * .30f &&
+        !listPrefix.containsMatchIn(before) && before.length >= 8 && after.length >= 5 &&
+        current.size.width <= previous.size.width * 1.15f && proseTail.containsMatchIn(before) &&
+        (after.last() in terminal || proseTail.containsMatchIn(after))
+    if (last.script == RowScript.Other && next.script == RowScript.Other && !numericWrap(before, after)) return false
     if (numericWrap(before, after)) return true
     if (listPrefix.containsMatchIn(before)) return false
     if (textContinuation(before, after)) return true
     if (valueEnd.containsMatchIn(before) &&
         !(before.first().isLatinLetter() && taxContinuation.containsMatchIn(after))) return false
+    if (last.script != RowScript.Japanese || next.script != RowScript.Japanese) return false
     if (current.size.width <= previous.size.width && compoundContinuation(before, after)) return true
     return columnFragment || !shortLabel(before) || !shortLabel(after)
 }
@@ -131,23 +142,46 @@ private fun priceColumnRows(bands: List<List<ParagraphRow>>): Set<Int> = buildSe
 
 internal fun groupParagraphs(lines: List<OcrLine>): List<OcrParagraph> {
     val rows = lines.mapIndexedNotNull { index, line ->
-        val text = correctOcrText(line.text.trim())
-        if (text.isEmpty()) return@mapIndexedNotNull null
+        val script = line.text.rowScript()
+        val text = if (script == RowScript.Latin) line.text else normalizeJapaneseOcr(line.text.trim())
+        if (text.isBlank()) return@mapIndexedNotNull null
         val box = line.region?.bounds?.takeIf { it.size.width > 0 && it.size.height > 0 }
         val vertical = box != null && box.size.height >= box.size.width * 1.55f && text.count(Char::isJapanese) >= 2
-        ParagraphRow(index, line.copy(text = text), box, vertical)
+        ParagraphRow(index, line.copy(text = text), box, vertical, script)
     }
-    fun group(ordered: List<ParagraphRow>, keepSeparate: Set<Int> = emptySet()): List<OcrParagraph> {
+    fun group(bands: List<List<ParagraphRow>>, keepSeparate: Set<Int> = emptySet(), columns: Boolean = false): List<OcrParagraph> {
         val groups = mutableListOf<MutableList<ParagraphRow>>()
-        for (row in ordered) {
-            val prior = groups.lastOrNull {
-                it.size < 8 && row.index !in keepSeparate && it.last().index !in keepSeparate &&
-                    appendable(it.first(), it.last(), row) &&
-                    it.sumOf { member -> member.line.text.length } + row.line.text.length <= 640
+        fun canJoin(group: List<ParagraphRow>, row: ParagraphRow): Boolean =
+            group.size < 8 && row.index !in keepSeparate && group.last().index !in keepSeparate &&
+                appendable(group.first(), group.last(), row) &&
+                group.sumOf { it.line.text.length } + row.line.text.length <= 640
+        var precedingBand = emptyList<MutableList<ParagraphRow>>()
+        var olderBand = emptyList<MutableList<ParagraphRow>>()
+        var precedingRows = emptyList<ParagraphRow>()
+        for (band in bands) {
+            val candidates = (precedingBand + olderBand).toMutableList()
+            val active = band.map { row ->
+                val prior = if (!columns) groups.lastOrNull { canJoin(it, row) } else {
+                    fun openColumn(group: List<ParagraphRow>): Boolean {
+                        if (group in precedingBand) return true
+                        val anchor = group.first().logical ?: return false
+                        val current = row.logical ?: return false
+                        val left = minOf(anchor.left, current.left)
+                        val right = maxOf(anchor.right, current.right)
+                        return precedingRows.none { middle -> middle.logical?.let { it.left < right && it.right > left } != false }
+                    }
+                    candidates.asSequence().filter { canJoin(it, row) && openColumn(it) }.minByOrNull {
+                        abs(it.last().logical!!.left - row.logical!!.left)
+                    }
+                }
+                if (prior != null) {
+                    candidates.remove(prior)
+                    prior.apply { add(row) }
+                } else mutableListOf(row).also(groups::add)
             }
-            if (prior != null) {
-                prior.add(row)
-            } else groups.add(mutableListOf(row))
+            olderBand = precedingBand.filter { it in candidates }
+            precedingBand = active
+            precedingRows = band
         }
         return groups.map { members ->
             val first = members.first()
@@ -162,8 +196,8 @@ internal fun groupParagraphs(lines: List<OcrLine>): List<OcrParagraph> {
         }
     }
     val horizontalBands = logicalBands(rows.filterNot(ParagraphRow::vertical))
-    val horizontal = group(horizontalBands.flatten(), priceColumnRows(horizontalBands))
-    val vertical = group(logicalBands(rows.filter(ParagraphRow::vertical)).flatten())
+    val horizontal = group(horizontalBands, priceColumnRows(horizontalBands), columns = true)
+    val vertical = group(logicalBands(rows.filter(ParagraphRow::vertical)))
     var nextVertical = 0
     return buildList {
         for (paragraph in horizontal) {

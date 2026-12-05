@@ -35,11 +35,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.disabled
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -50,12 +46,12 @@ private val blue = Color(0xffa8c7fa)
 
 @Composable
 internal fun LensScreen(
-    source: String,
     target: String,
     result: Boolean,
     shutterEnabled: Boolean = false,
     galleryEnabled: Boolean = true,
     translated: Boolean = false,
+    hasOverlay: Boolean = translated,
     showingOriginal: Boolean = false,
     history: Boolean = false,
     flash: Boolean = false,
@@ -65,7 +61,6 @@ internal fun LensScreen(
     onBack: () -> Unit = {},
     onHistory: () -> Unit = {},
     onTorch: () -> Unit = {},
-    onSource: () -> Unit = {},
     onTarget: () -> Unit = {},
     onPacks: () -> Unit = {},
     onBenchmark: () -> Unit = {},
@@ -92,17 +87,18 @@ internal fun LensScreen(
                 Box(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
                     Row(Modifier.align(Alignment.CenterStart)) {
                         ToolbarIcon(Glyph.Back, "Back", onClick = onBack)
-                        ToolbarIcon(Glyph.Flash, if (flashOn) "Turn flash off" else "Turn flash on",
-                            enabled = flash && !result, active = flashOn, onClick = onTorch)
+                        if (flash && !result) ToolbarIcon(Glyph.Flash,
+                            if (flashOn) "Turn flash off" else "Turn flash on", active = flashOn, onClick = onTorch)
                     }
                     Text("JP Offline Lite", Modifier.align(Alignment.Center), color = Color.White,
                         style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Row(Modifier.align(Alignment.CenterEnd)) {
-                        ToolbarIcon(Glyph.History, "Last translation", enabled = history, onClick = onHistory)
                         Box {
-                            ToolbarIcon(Glyph.Menu, "More options", onClick = { menu = true })
+                            TextButton(onClick = { menu = true }) { Text("Settings", color = Color.White) }
                             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                                 DropdownMenuItem(text = { Text("下載離線語言包") }, onClick = { menu = false; onPacks() })
+                                if (history) DropdownMenuItem(text = { Text("Last translation") },
+                                    onClick = { menu = false; onHistory() })
                                 DropdownMenuItem(text = { Text("Benchmark / 一鍵完整測試") },
                                     onClick = { menu = false; onBenchmark() })
                                 DropdownMenuItem(text = { Text("Translate typed text") }, onClick = { menu = false; onText() })
@@ -111,8 +107,7 @@ internal fun LensScreen(
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    LanguagePill(source, "Source language", onSource)
-                    Text("→", color = Color.White)
+                    Text("Japanese →", color = Color.White, style = MaterialTheme.typography.labelLarge)
                     LanguagePill(target, "Target language", onTarget)
                 }
             }
@@ -133,11 +128,13 @@ internal fun LensScreen(
                 if (result) {
                     if (translated) {
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            TextButton(onClick = onToggleOriginal) { Text(if (showingOriginal) "Translation" else "Original") }
+                            if (hasOverlay) TextButton(onClick = onToggleOriginal) {
+                                Text(if (showingOriginal) "Translation" else "Original")
+                            }
                             Button(onClick = onCopy) { Text("Copy") }
                             Button(onClick = onShare) { Text("Share") }
                         }
-                        GoogleAttribution()
+                        if (hasOverlay && !showingOriginal) GoogleAttribution()
                     } else if (packNeeded) {
                         Button(onClick = onPacks) { Text("下載離線語言包") }
                     }
@@ -163,7 +160,6 @@ internal fun LensScreen(
                         }
                     }
                 }
-                Modes()
             }
         }
     }
@@ -177,32 +173,12 @@ private fun LanguagePill(label: String, description: String, onClick: () -> Unit
     }
 }
 
-@Composable
-private fun Modes() {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-        listOf("Search", "Translate", "Conversation", "Create").forEach { mode ->
-            val current = mode == "Translate"
-            Surface(shape = CircleShape, color = if (current) blue else Color.Transparent,
-                contentColor = if (current) Color(0xff0a2343) else Color(0xffa0a0a7),
-                modifier = Modifier.semantics(mergeDescendants = true) {
-                    role = Role.Tab
-                    selected = current
-                    if (!current) disabled()
-                }) {
-                Text(mode, Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
-                    style = MaterialTheme.typography.labelMedium, maxLines = 1)
-            }
-        }
-    }
-}
-
-private enum class Glyph { Back, Flash, History, Menu, Gallery, Translate }
+private enum class Glyph { Back, Flash, Gallery, Translate }
 
 @Composable
-private fun ToolbarIcon(glyph: Glyph, label: String, enabled: Boolean = true, active: Boolean = false, onClick: () -> Unit) {
-    IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.semantics { contentDescription = label }) {
-        IconGlyph(glyph, if (active) blue else Color.White.copy(alpha = if (enabled) 1f else .38f))
+private fun ToolbarIcon(glyph: Glyph, label: String, active: Boolean = false, onClick: () -> Unit) {
+    IconButton(onClick = onClick, modifier = Modifier.semantics { contentDescription = label }) {
+        IconGlyph(glyph, if (active) blue else Color.White)
     }
 }
 
@@ -226,14 +202,6 @@ private fun IconGlyph(glyph: Glyph, color: Color, edge: Int = 24) {
                     line(18f, 11f, 12f, 11f)
                     line(12f, 11f, 13f, 3f)
                 }
-                Glyph.History -> {
-                    drawArc(color, 214f, 307f, false, Offset(4f, 4f), Size(16f, 16f), style = Stroke(2f))
-                    line(4f, 5f, 4f, 10f)
-                    line(4f, 10f, 9f, 10f)
-                    line(12f, 7f, 12f, 12f)
-                    line(12f, 12f, 15f, 14f)
-                }
-                Glyph.Menu -> listOf(5f, 12f, 19f).forEach { drawCircle(color, 1.6f, Offset(12f, it)) }
                 Glyph.Gallery -> {
                     drawRect(color, Offset(3f, 4f), Size(18f, 16f), style = Stroke(2f))
                     drawCircle(color, 1.5f, Offset(8f, 9f))
