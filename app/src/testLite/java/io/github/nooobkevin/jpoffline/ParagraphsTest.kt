@@ -26,6 +26,45 @@ class ParagraphsTest {
 
     @Test fun wrapsInquiriesDesk() = assertWrapped("お問い合わせ", "受付")
 
+    @Test fun compoundWrapsAreNotTiedToSpecificNamesOrLabels() {
+        assertWrapped("京都国立", "博物館")
+        assertWrapped("国立科学", "博物館")
+        assertWrapped("京都国立", "植物園")
+        assertWrapped("チケット", "受付")
+        assertWrapped("オンライン", "予約")
+    }
+
+    @Test fun compoundHeuristicDoesNotJoinAHeadingToAnAdjacentLabel() {
+        for (next in listOf("受付時間", "受付: 9:00", "受付：９時", "・受付")) {
+            assertSeparateRows(listOf(row("お問い合わせ", 10, 10, 120), row(next, 10, 34, 120)))
+        }
+        assertSeparateRows(listOf(row("お問い合わせ", 10, 10, 70), row("受付", 10, 34, 120)))
+        assertSeparateRows(listOf(row("チケット", 10, 10, 120), row("受付", 10, 34, 100, block = 1)))
+    }
+
+    @Test fun ordinalContinuationMustEndAtAWordBoundary() {
+        assertWrapped("第１０", "会場です")
+        assertWrapped("第３", "章まで")
+        assertWrapped("第3", "回、")
+        for ((first, next) in listOf("第2" to "部屋", "第3" to "回戦表", "第3" to "会場名", "第3" to "章 目次")) {
+            assertSeparateRows(listOf(row(first, 10, 10, 120), row(next, 10, 34, 120)))
+        }
+    }
+
+    @Test fun numberContinuationsRequireProseRatherThanTrailingItemOrLabelValues() {
+        assertWrapped("参加者が２０", "人です")
+        assertWrapped("開始は２３", "：５９までです")
+        val labels = listOf(
+            "会議室 2" to "号", "セット 20" to "名", "セット 500" to "名まで",
+            "品番 12" to ":30", "おにぎり 150" to "台", "会議室2" to "号",
+            "合計 20" to "名です", "定員 20" to "人", "茶 500" to "mL",
+            "営業時間は24" to ":30", "営業時間は10" to ":99", "定員は20" to "名前",
+        )
+        for ((first, next) in labels) {
+            assertSeparateRows(listOf(row(first, 10, 10, 120), row(next, 10, 34, 120)))
+        }
+    }
+
     @Test fun counterContinuationDoesNotJoinAcrossAReceiptAmount() {
         val source = listOf(row("合計 ¥20", 10, 10, 120), row("名です", 10, 34, 120))
         assertEquals(source.map(OcrLine::text), groupParagraphs(source).map { it.line.text })

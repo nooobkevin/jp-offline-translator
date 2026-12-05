@@ -15,13 +15,20 @@ private val listPrefix = Regex("""^(?:[・●○◆■※•◦]|[-–—][\s　
 private const val ValueUnit = """(?:円|時|分|秒|個|本|枚|人|点|[％%]|kg|mg|g|m[Ll]|[Ll]|km|cm|mm|m)"""
 private val valueEnd = Regex("""[0-9０-９]\s*(?:$ValueUnit)?(?:\s*(?:[（(]税込[）)]|税込))?$""")
 private val standaloneValue = Regex("""^[￥¥$€£＋+]?[0-9０-９][0-9０-９.,，．:/：／\-－ー ]*(?:$ValueUnit|税込)?$""")
-private val unitStart = Regex("""^$ValueUnit(?![A-Za-z])""")
-private val counterContinuation = Regex("""^(?:名|台|冊|匹|歳|号)(?:$|です|でした|まで|[、。])""")
-private val minuteContinuation = Regex("""^[:：][0-5０-５][0-9０-９](?![0-9０-９])""")
-private val hourEnd = Regex("""(?:^|[^0-9０-９])(?:[01０１]?[0-9０-９]|[2２][0-3０-３])$""")
-private val ordinalEnd = Regex("""第[0-9０-９]+$""")
-private val ordinalContinuation = Regex("""^(?:会場|章|節|条|回|部|号)(?![0-9０-９])""")
-private val currencyAmountEnd = Regex("""[￥¥$€£]\s*[0-9０-９][0-9０-９,，.．]*$""")
+private const val ContinuationEnd = """(?:$|で(?:す|した)|まで|[、。！？!?）)])"""
+private const val QuantifiedProse = """[\p{IsHan}\p{IsHiragana}\p{IsKatakana}](?:は|が|を|に|で|の|へ|と|も|約)"""
+private val quantifiedProseEnd = Regex("""$QuantifiedProse[0-9０-９]+$""")
+private val measurementStart = Regex("""^(?:kg|mg|g|m[Ll]|[Ll]|km|cm|mm|m)(?![A-Za-z])""")
+private val counterContinuation = Regex("""^(?:名|台|冊|匹|歳|号|円|時|分|秒|個|本|枚|人|点)$ContinuationEnd""")
+private val minuteContinuation = Regex("""^[:：][0-5０-５][0-9０-９](?:$|まで|から|[、。！？!?～〜－-])""")
+private val proseHourEnd = Regex("""$QuantifiedProse(?:[01０１]?[0-9０-９]|[2２][0-3０-３])$""")
+private val ordinalEnd = Regex("""(?:^|[^\p{IsHan}\p{IsHiragana}\p{IsKatakana}0-9０-９])第[0-9０-９]+$""")
+private val ordinalContinuation = Regex("""^(?:会場|章|節|条|回|部|号)$ContinuationEnd""")
+private val labeledValue = Regex("""^[\p{IsHan}\p{IsHiragana}\p{IsKatakana}ー]{1,10}\s*[:：]\s*\S""")
+private val kanjiModifier = Regex("""^\p{IsHan}{4,8}$""")
+private val kanaModifier = Regex("""^(?:[\p{IsKatakana}ー]{4,8}|[おご](?:\p{IsHan}\p{IsHiragana}{0,3}){2,4})$""")
+private val institutionNoun = Regex("""^\p{IsHan}{2}[館園所院堂局署庁]$""")
+private val serviceNoun = Regex("""^\p{IsHan}[付約口]$""")
 private val proseTail = Regex("""(?:は|が|を|に|で|の|へ|と|も|て|まで|から|ます|です)$""")
 private val taxContinuation = Regex("""(?i)^(?:tax(?:es)? (?:not )?(?:included|excluded)|(?:including|excluding) tax)\b""")
 
@@ -33,7 +40,9 @@ private fun numericWrap(before: String, after: String): Boolean {
     val end = before.last()
     return if (after.first().isDigit()) {
         end in "￥¥$€£" || (end in ",，.．:：/／-－" && before.getOrNull(before.lastIndex - 1)?.isDigit() == true)
-    } else end.isDigit() && unitStart.containsMatchIn(after)
+    } else end.isDigit() && (after.first() in "%％" ||
+        (measurementStart.containsMatchIn(after) &&
+            (standaloneValue.matches(before) || quantifiedProseEnd.containsMatchIn(before))))
 }
 
 private fun shortLabel(text: String): Boolean {
@@ -43,12 +52,14 @@ private fun shortLabel(text: String): Boolean {
 }
 
 private fun textContinuation(before: String, after: String): Boolean =
-    (before.last().isDigit() && !standaloneValue.matches(before) && !currencyAmountEnd.containsMatchIn(before) &&
-        (counterContinuation.containsMatchIn(after) ||
-            (hourEnd.containsMatchIn(before) && minuteContinuation.containsMatchIn(after)) ||
-            (ordinalEnd.containsMatchIn(before) && ordinalContinuation.containsMatchIn(after)))) ||
-        (before.endsWith("東京国立") && after.startsWith("博物館")) ||
-        (before.endsWith("お問い合わせ") && after.startsWith("受付"))
+    before.last().isDigit() &&
+        ((quantifiedProseEnd.containsMatchIn(before) && counterContinuation.containsMatchIn(after)) ||
+            (proseHourEnd.containsMatchIn(before) && minuteContinuation.containsMatchIn(after)) ||
+            (ordinalEnd.containsMatchIn(before) && ordinalContinuation.containsMatchIn(after)))
+
+private fun compoundContinuation(before: String, after: String): Boolean =
+    (kanjiModifier.matches(before) && institutionNoun.matches(after)) ||
+        (kanaModifier.matches(before) && serviceNoun.matches(after))
 
 private fun joinRows(before: String, after: String): String {
     val end = before.last()
@@ -83,12 +94,13 @@ private fun appendable(first: ParagraphRow, last: ParagraphRow, next: ParagraphR
     if (!columnFragment && !aligned) return false
     val before = last.line.text
     val after = next.line.text
-    if (before.last() in terminal || listPrefix.containsMatchIn(after)) return false
+    if (before.last() in terminal || listPrefix.containsMatchIn(after) || labeledValue.containsMatchIn(after)) return false
     if (numericWrap(before, after)) return true
     if (listPrefix.containsMatchIn(before)) return false
     if (textContinuation(before, after)) return true
     if (valueEnd.containsMatchIn(before) &&
         !(before.first().isLatinLetter() && taxContinuation.containsMatchIn(after))) return false
+    if (current.size.width <= previous.size.width && compoundContinuation(before, after)) return true
     return columnFragment || !shortLabel(before) || !shortLabel(after)
 }
 
