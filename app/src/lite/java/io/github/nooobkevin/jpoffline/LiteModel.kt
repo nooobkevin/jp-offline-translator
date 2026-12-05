@@ -56,7 +56,6 @@ internal data class LiteState(
     val busy: Boolean = false,
     val status: String = "",
     val photo: LitePhoto? = null,
-    val hasHistory: Boolean = false,
     val text: String = "",
     val output: String = "",
     val rows: List<LiteBenchmarkRow> = emptyList(),
@@ -109,7 +108,6 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
     private var operation: Job? = null
     private var generation = 0L
     private var drawToken = 0L
-    private var history: LitePhoto? = null
     private var latestCapture: Capture? = null
     private var pendingDraw: Pair<Long, CompletableDeferred<Long>>? = null
     private var opened = -1L
@@ -261,7 +259,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
                 }
                 val recognizedAt = now()
                 val paragraphs = withContext(Dispatchers.Default) {
-                    groupParagraphs(recognized.toOcrLines(false)).filter {
+                    groupParagraphs(recognized.toOcrLines(false, includeElements = true)).filter {
                         val script = it.line.text.rowScript()
                         script == RowScript.Japanese || script == RowScript.Mixed
                     }
@@ -313,10 +311,10 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
         val current = mutable.value
         if (current.ready && current.text.isNotBlank()) {
             val plan = withContext(Dispatchers.Default) {
-                planLiteText(current.text.lines(), current.target == LiteTarget.Chinese)
+                planTypedLiteText(current.text, current.target == LiteTarget.Chinese)
             }
             val result = withContext(Dispatchers.IO) { LiteRuntime.engine.translatePrepared(current.target, plan) }
-            mutable.update { it.copy(output = result.lines.joinToString("\n")) }
+            mutable.update { it.copy(output = result.lines.joinToString("")) }
         }
     }
 
@@ -387,7 +385,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
     private data class PhotoOcr(val photo: LitePhoto, val recognizedAt: Long, val groupingMs: Long)
 
     private suspend fun ocr(bitmap: Bitmap, target: LiteTarget, id: Long) = withContext(Dispatchers.Default) {
-        val lines = recognizeJapanese(bitmap, LiteRuntime.recognizer, wholeBlocks = false)
+        val lines = recognizeJapanese(bitmap, LiteRuntime.recognizer, wholeBlocks = false, includeElements = true)
         val recognizedAt = now()
         val paragraphs = groupParagraphs(lines)
         PhotoOcr(LitePhoto(OcrImage(bitmap, lines), target, paragraphs = paragraphs, id = id), recognizedAt, now() - recognizedAt)
@@ -454,7 +452,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun planPhoto(photo: LitePhoto) = withContext(Dispatchers.Default) {
-        planLiteText(photo.paragraphs.map { it.line.text }, photo.target == LiteTarget.Chinese)
+        planLiteSources(photo.paragraphs.map(OcrParagraph::source), photo.target == LiteTarget.Chinese)
     }
 
     private data class PhotoInference(
@@ -487,8 +485,8 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
             it.overlayPrepMs = prepMs
             it.token = token
         }
-        if (draw != null) pendingDraw = token to draw else history = translated
-        mutable.update { it.copy(photo = translated, status = "", hasHistory = history != null) }
+        if (draw != null) pendingDraw = token to draw
+        mutable.update { it.copy(photo = translated, status = "") }
         return PhotoInference(result, done, mappingMs, prepMs)
     }
 
@@ -505,12 +503,8 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
         generation++
         operation?.cancel()
         pendingDraw = null
+        latestCapture = null
         mutable.update { it.copy(photo = null, busy = false, status = "") }
-    }
-
-    fun showHistory() {
-        if (mutable.value.busy) return
-        history?.let { last -> mutable.update { it.copy(photo = last, target = last.target, status = "") } }
     }
 
     private suspend fun infer(engine: MlKitEngine, target: LiteTarget, lines: List<String>) =

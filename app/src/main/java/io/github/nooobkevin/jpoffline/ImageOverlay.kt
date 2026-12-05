@@ -228,7 +228,7 @@ internal fun OverlayPreview(
                 val background = Paint(Paint.ANTI_ALIAS_FLAG)
                 val scale = fitScale(view)
                 val overlays = if (!showOverlay || scale <= 0f) emptyList()
-                    else layoutFrozen?.invoke(11.sp.toPx() / scale) ?: labels.map(::prepareOverlay)
+                    else layoutFrozen?.invoke(11.sp.toPx() / (scale * zoom)) ?: labels.map(::prepareOverlay)
                 val selectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = selectionColor
                     style = Paint.Style.STROKE

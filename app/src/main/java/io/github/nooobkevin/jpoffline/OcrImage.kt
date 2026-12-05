@@ -33,16 +33,17 @@ internal suspend fun recognizeJapanese(
     bitmap: Bitmap,
     recognizer: TextRecognizer,
     wholeBlocks: Boolean,
-): List<OcrLine> = recognizer.process(InputImage.fromBitmap(bitmap, 0)).await().toOcrLines(wholeBlocks)
+    includeElements: Boolean = false,
+): List<OcrLine> = recognizer.process(InputImage.fromBitmap(bitmap, 0)).await().toOcrLines(wholeBlocks, includeElements)
 
-internal fun Text.toOcrLines(wholeBlocks: Boolean): List<OcrLine> =
+internal fun Text.toOcrLines(wholeBlocks: Boolean, includeElements: Boolean = false): List<OcrLine> =
     textBlocks.flatMapIndexed { block, recognizedBlock ->
         val areas = if (wholeBlocks) {
             listOf(Triple(recognizedBlock.text, recognizedBlock.boundingBox, recognizedBlock.cornerPoints))
         } else {
             recognizedBlock.lines.map { Triple(it.text, it.boundingBox, it.cornerPoints) }
         }
-        areas.map { (text, box, points) ->
+        areas.mapIndexed { index, (text, box, points) ->
             val bounds = box?.let {
                 ImageRect(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat())
             }
@@ -54,6 +55,11 @@ internal fun Text.toOcrLines(wholeBlocks: Boolean): List<OcrLine> =
                 box?.bottom ?: corners.maxOfOrNull { it.y.toInt() } ?: 0,
                 overlayRegion(bounds, corners),
                 block,
+                elements = if (includeElements && !wholeBlocks) recognizedBlock.lines[index].elements.map { element ->
+                    OcrElement(element.text, element.boundingBox?.let {
+                        ImageRect(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat())
+                    })
+                } else emptyList(),
             )
         }
     }

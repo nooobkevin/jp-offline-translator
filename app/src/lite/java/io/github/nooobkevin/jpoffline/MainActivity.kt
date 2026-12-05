@@ -50,6 +50,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
@@ -90,7 +91,7 @@ internal fun LiteTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xffa8c7fa)), content = content)
 }
 
-private enum class Panel { Packs, Tools, Target, Text }
+private enum class Panel { Packs, Tools, Target, Text, TranslationHelp }
 
 @Composable
 private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
@@ -125,7 +126,6 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
             translated = fullText.isNotBlank(),
             hasOverlay = photo?.prepared?.overlays?.isNotEmpty() == true,
             showingOriginal = !showTranslation,
-            history = state.hasHistory && !state.busy,
             flash = camera?.torchAvailable == true,
             flashOn = camera?.torchOn == true,
             packNeeded = !state.ready && !state.packsBusy,
@@ -136,12 +136,12 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
                 else -> ""
             },
             onBack = back,
-            onHistory = model::showHistory,
             onTorch = { camera?.toggleTorch?.invoke() },
             onTarget = { panel = Panel.Target },
             onPacks = { panel = Panel.Packs },
             onBenchmark = { showTranslation = true; panel = Panel.Tools },
             onText = { panel = Panel.Text },
+            onTranslationHelp = { panel = Panel.TranslationHelp },
             onToggleOriginal = { showTranslation = !showTranslation },
             onCapture = { camera?.takePhoto?.invoke() },
             onGallery = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
@@ -223,8 +223,23 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
                 GoogleAttribution()
             }
         }
+        Panel.TranslationHelp -> ToolsDialog("Translation help", { panel = null }) {
+            TranslationHelp()
+        }
         null -> Unit
     }
+}
+
+@Composable
+internal fun TranslationHelp() {
+    val uriHandler = LocalUriHandler.current
+    Text("Google Translate powers automatic translation in JP Offline Lite. Some signage uses the app’s own glossary.")
+    TextButton(onClick = { uriHandler.openUri("https://cloud.google.com/translate") }) {
+        Text("Google Cloud Translation")
+    }
+    Text("THIS SERVICE MAY CONTAIN TRANSLATIONS POWERED BY GOOGLE. GOOGLE DISCLAIMS ALL WARRANTIES " +
+        "RELATED TO THE TRANSLATIONS, EXPRESS OR IMPLIED, INCLUDING ANY WARRANTIES OF ACCURACY, RELIABILITY, " +
+        "AND ANY IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.")
 }
 
 @Composable

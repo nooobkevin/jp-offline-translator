@@ -7,6 +7,7 @@ import android.graphics.Paint
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
@@ -22,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -104,6 +106,7 @@ class TranslateScreenSnapshotTest {
         compose.onNodeWithText("Settings").performClick()
         compose.onNodeWithText("下載離線語言包").assertIsEnabled()
         compose.onNodeWithText("Last translation").assertDoesNotExist()
+        compose.onNodeWithText("Translation help").assertIsEnabled()
         compose.onNodeWithText("下載離線語言包").performClick()
         compose.onNodeWithText("Live: on").assertIsEnabled()
         compose.onNodeWithTag("translate-screen").captureRoboImage(dir.resolve("live-overlay-host.png").absolutePath)
@@ -120,7 +123,7 @@ class TranslateScreenSnapshotTest {
         restoration.setContent {
             LiteTheme {
                 var translated by rememberPhotoTranslation(photo.id)
-                LensScreen("Chinese", result = true, translated = true, history = true,
+                LensScreen("Chinese", result = true, translated = true,
                     status = "SIMULATED TRANSLATION", showingOriginal = !translated,
                     onToggleOriginal = { translated = !translated }) { modifier ->
                     FrozenPhoto(photo, modifier, showTranslation = translated)
@@ -196,7 +199,7 @@ class TranslateScreenSnapshotTest {
             qualityRow("Guest Services", 622, 445, 335, 52, 3),
         )
         val groups = groupParagraphs(lines)
-        val plan = planLiteText(groups.map { it.line.text }, chinese = true)
+        val plan = planLiteSources(groups.map(OcrParagraph::source), chinese = true)
         assertEquals(listOf("植物温室は今週末まで公開しています。"), plan.requests)
         val output = plan.restore(listOf("植物温室开放至本周末。"))
         assertEquals(listOf("Weekend tour", "Meet by the fountain.", "Guest Services"), output.filter { it.rowScript() == RowScript.Latin })
@@ -217,21 +220,28 @@ class TranslateScreenSnapshotTest {
     @Test fun frozenZoomAndPanRestoreWithTheSamePhoto() {
         val frame = Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888)
         var viewport: ImageRect? = null
+        var fontFloor = 0f
         val restoration = StateRestorationTester(compose)
         restoration.setContent {
             LiteTheme {
-                OverlayPreview(frame, emptyList(), false, null, { viewport = it },
-                    Modifier.size(200.dp), layoutFrozen = { emptyList() }) {}
+                OverlayPreview(frame, emptyList(), true, null, { viewport = it },
+                    Modifier.size(200.dp), layoutFrozen = { fontFloor = it; emptyList() }) {}
             }
         }
         val fit = compose.runOnIdle { checkNotNull(viewport) }
-        val photo = compose.onNodeWithContentDescription("Original image")
+        val photo = compose.onNodeWithContentDescription("Image with translation overlay")
+        photo.captureRoboImage(dir.resolve("overlay-fit-host.png").absolutePath)
+        val fitFontFloor = compose.runOnIdle { fontFloor }
         photo.performTouchInput {
             pinch(center - Offset(width * .12f, 0f), center - Offset(width * .42f, 0f),
                 center + Offset(width * .12f, 0f), center + Offset(width * .42f, 0f))
         }
         val zoomed = compose.runOnIdle { checkNotNull(viewport) }
         assertTrue(zoomed.size.width < fit.size.width)
+        photo.captureRoboImage(dir.resolve("overlay-zoom-host.png").absolutePath)
+        val zoomFontFloor = compose.runOnIdle { fontFloor }
+        assertTrue("Fit floor $fitFontFloor; zoomed floor $zoomFontFloor",
+            zoomFontFloor > 0f && zoomFontFloor < fitFontFloor)
         photo.performTouchInput { swipe(center, center + Offset(width * .19f, 0f)) }
         val panned = compose.runOnIdle { checkNotNull(viewport) }
         assertTrue(panned.left < zoomed.left)
@@ -239,5 +249,17 @@ class TranslateScreenSnapshotTest {
         val restored = compose.runOnIdle { checkNotNull(viewport) }
         assertEquals(panned.left, restored.left, .01f)
         assertEquals(panned.size.width, restored.size.width, .01f)
+    }
+
+    @Test fun translationHelpDisplaysAttributionLinkAndDisclaimer() {
+        compose.setContent {
+            LiteTheme {
+                Column(Modifier.testTag("translation-help")) { TranslationHelp() }
+            }
+        }
+        compose.onNodeWithText("Google Translate powers automatic translation", substring = true).assertExists()
+        compose.onNodeWithText("Google Cloud Translation").assertIsEnabled()
+        compose.onNodeWithText("GOOGLE DISCLAIMS ALL WARRANTIES", substring = true).assertExists()
+        compose.onNodeWithTag("translation-help").captureRoboImage(dir.resolve("translation-help-host.png").absolutePath)
     }
 }

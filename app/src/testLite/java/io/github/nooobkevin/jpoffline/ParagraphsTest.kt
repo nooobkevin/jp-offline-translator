@@ -10,8 +10,8 @@ class ParagraphsTest {
         return OcrLine(text, left, top, top + height, rect.quad(), block)
     }
 
-    private fun assertWrapped(first: String, second: String) {
-        val paragraph = groupParagraphs(listOf(row(first, 10, 10, 120), row(second, 10, 34, 120))).single()
+    private fun assertWrapped(first: String, second: String, tailWidth: Int = 120) {
+        val paragraph = groupParagraphs(listOf(row(first, 10, 10, 120), row(second, 10, 34, tailWidth))).single()
         assertEquals(normalizeJapaneseOcr(first + second), paragraph.line.text)
         assertEquals(listOf(0, 1), paragraph.rows)
     }
@@ -22,16 +22,16 @@ class ParagraphsTest {
 
     @Test fun wrapsTimeBeforeMinutesSeparator() = assertWrapped("営業時間は10", ":30")
 
-    @Test fun wrapsMuseumName() = assertWrapped("東京国立", "博物館")
+    @Test fun wrapsMuseumName() = assertWrapped("東京国立", "博物館", tailWidth = 90)
 
-    @Test fun wrapsInquiriesDesk() = assertWrapped("お問い合わせ", "受付")
+    @Test fun wrapsInquiriesDesk() = assertWrapped("お問い合わせ", "受付", tailWidth = 48)
 
     @Test fun compoundWrapsAreNotTiedToSpecificNamesOrLabels() {
-        assertWrapped("京都国立", "博物館")
-        assertWrapped("国立科学", "博物館")
-        assertWrapped("京都国立", "植物園")
-        assertWrapped("チケット", "受付")
-        assertWrapped("オンライン", "予約")
+        assertWrapped("京都国立", "博物館", tailWidth = 90)
+        assertWrapped("国立科学", "博物館", tailWidth = 90)
+        assertWrapped("京都国立", "植物園", tailWidth = 90)
+        assertWrapped("チケット", "受付", tailWidth = 60)
+        assertWrapped("オンライン", "予約", tailWidth = 48)
     }
 
     @Test fun compoundHeuristicDoesNotJoinAHeadingToAnAdjacentLabel() {
@@ -40,6 +40,12 @@ class ParagraphsTest {
         }
         assertSeparateRows(listOf(row("お問い合わせ", 10, 10, 70), row("受付", 10, 34, 120)))
         assertSeparateRows(listOf(row("チケット", 10, 10, 120), row("受付", 10, 34, 100, block = 1)))
+        assertSeparateRows(listOf(row("東京国立", 10, 10, 120), row("博物館", 10, 34, 110)))
+        assertSeparateRows(listOf(row("お問い合わせ", 10, 10, 120), row("受付", 10, 44, 48)))
+        for ((first, next) in listOf("観覧料金" to "案内所", "エレベーター" to "出口",
+            "チケット" to "窓口", "お支払い" to "受付", "開館時間" to "博物館")) {
+            assertSeparateRows(listOf(row(first, 10, 10, first.length * 20), row(next, 10, 34, next.length * 20)))
+        }
     }
 
     @Test fun ordinalContinuationMustEndAtAWordBoundary() {

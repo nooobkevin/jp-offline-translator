@@ -8,7 +8,10 @@ internal data class OcrLine(
     val region: ImageQuad? = null,
     val block: Int? = null,
     val sourceRows: Int = 1,
+    val elements: List<OcrElement> = emptyList(),
 )
+
+internal data class OcrElement(val text: String, val bounds: ImageRect?)
 
 private val extensionMisread = Regex("""(内線(?:番号)?[：:\s"'「“]*)[gｇ](?=[\s。．」"'”）)]|$)""")
 

@@ -53,18 +53,17 @@ internal fun LensScreen(
     translated: Boolean = false,
     hasOverlay: Boolean = translated,
     showingOriginal: Boolean = false,
-    history: Boolean = false,
     flash: Boolean = false,
     flashOn: Boolean = false,
     packNeeded: Boolean = false,
     status: String = "",
     onBack: () -> Unit = {},
-    onHistory: () -> Unit = {},
     onTorch: () -> Unit = {},
     onTarget: () -> Unit = {},
     onPacks: () -> Unit = {},
     onBenchmark: () -> Unit = {},
     onText: () -> Unit = {},
+    onTranslationHelp: () -> Unit = {},
     onToggleOriginal: () -> Unit = {},
     onCapture: () -> Unit = {},
     onGallery: () -> Unit = {},
@@ -97,11 +96,11 @@ internal fun LensScreen(
                             TextButton(onClick = { menu = true }) { Text("Settings", color = Color.White) }
                             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                                 DropdownMenuItem(text = { Text("下載離線語言包") }, onClick = { menu = false; onPacks() })
-                                if (history) DropdownMenuItem(text = { Text("Last translation") },
-                                    onClick = { menu = false; onHistory() })
                                 DropdownMenuItem(text = { Text("Benchmark / 一鍵完整測試") },
                                     onClick = { menu = false; onBenchmark() })
                                 DropdownMenuItem(text = { Text("Translate typed text") }, onClick = { menu = false; onText() })
+                                DropdownMenuItem(text = { Text("Translation help") },
+                                    onClick = { menu = false; onTranslationHelp() })
                             }
                         }
                     }

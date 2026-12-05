@@ -2,7 +2,10 @@ package io.github.nooobkevin.jpoffline
 
 import kotlin.math.abs
 
-internal data class OcrParagraph(val line: OcrLine, val rows: List<Int>, val vertical: Boolean)
+internal data class OcrParagraph(
+    val line: OcrLine, val rows: List<Int>, val vertical: Boolean,
+    val source: LiteTextSource = LiteTextSource(line.text),
+)
 
 private data class ParagraphRow(
     val index: Int, val line: OcrLine, val box: ImageRect?, val vertical: Boolean, val script: RowScript,
@@ -28,9 +31,10 @@ private val ordinalEnd = Regex("""(?:^|[^\p{IsHan}\p{IsHiragana}\p{IsKatakana}0-
 private val ordinalContinuation = Regex("""^(?:会場|章|節|条|回|部|号)$ContinuationEnd""")
 private val labeledValue = Regex("""^[\p{IsHan}\p{IsHiragana}\p{IsKatakana}ー]{1,10}\s*[:：]\s*\S""")
 private val kanjiModifier = Regex("""^\p{IsHan}{4,8}$""")
-private val kanaModifier = Regex("""^(?:[\p{IsKatakana}ー]{4,8}|[おご](?:\p{IsHan}\p{IsHiragana}{0,3}){2,4})$""")
-private val institutionNoun = Regex("""^\p{IsHan}{2}[館園所院堂局署庁]$""")
-private val serviceNoun = Regex("""^\p{IsHan}[付約口]$""")
+private val kanaModifier = Regex("""^(?:[\p{IsKatakana}ー]{4,8}|[おご](?:\p{IsHan}\p{IsHiragana}{0,3}){1,3}\p{IsHan}\p{IsHiragana}{0,2}[せみ])$""")
+private val institutionNoun = Regex("""^\p{IsHan}{2}[館園]$""")
+private val headingEnd = Regex("""(?:料金|時間|案内|展示)$""")
+private val serviceNoun = Regex("""^\p{IsHan}[付約]$""")
 private val proseTail = Regex("""(?:は|が|を|に|で|の|へ|と|も|て|まで|から|ます|です)$""")
 private val taxContinuation = Regex("""(?i)^(?:tax(?:es)? (?:not )?(?:included|excluded)|(?:including|excluding) tax)\b""")
 
@@ -60,10 +64,10 @@ private fun textContinuation(before: String, after: String): Boolean =
             (ordinalEnd.containsMatchIn(before) && ordinalContinuation.containsMatchIn(after)))
 
 private fun compoundContinuation(before: String, after: String): Boolean =
-    (kanjiModifier.matches(before) && institutionNoun.matches(after)) ||
+    (kanjiModifier.matches(before) && !headingEnd.containsMatchIn(before) && institutionNoun.matches(after)) ||
         (kanaModifier.matches(before) && serviceNoun.matches(after))
 
-private fun joinRows(before: String, after: String): String {
+private fun rowSeparator(before: String, after: String): String {
     val end = before.last()
     val start = after.first()
     val space = !numericWrap(before, after) && (
@@ -71,7 +75,7 @@ private fun joinRows(before: String, after: String): String {
             (end in ".,;:" && before.getOrNull(before.lastIndex - 1)?.isLatinLetter() == true))) ||
             (end.isLatinLetter() && start.isDigit())
         )
-    return before + (if (space) " " else "") + after
+    return if (space) " " else ""
 }
 
 private fun ImageRect.union(other: ImageRect) = ImageRect(
@@ -111,7 +115,10 @@ private fun appendable(first: ParagraphRow, last: ParagraphRow, next: ParagraphR
     if (valueEnd.containsMatchIn(before) &&
         !(before.first().isLatinLetter() && taxContinuation.containsMatchIn(after))) return false
     if (last.script != RowScript.Japanese || next.script != RowScript.Japanese) return false
-    if (current.size.width <= previous.size.width && compoundContinuation(before, after)) return true
+    if (compoundContinuation(before, after)) {
+        return gap in 0f..(font * .45f) && abs(current.left - previous.left) <= font * .30f &&
+            current.size.width <= previous.size.width * .80f
+    }
     return columnFragment || !shortLabel(before) || !shortLabel(after)
 }
 
@@ -143,7 +150,7 @@ private fun priceColumnRows(bands: List<List<ParagraphRow>>): Set<Int> = buildSe
 internal fun groupParagraphs(lines: List<OcrLine>): List<OcrParagraph> {
     val rows = lines.mapIndexedNotNull { index, line ->
         val script = line.text.rowScript()
-        val text = if (script == RowScript.Latin) line.text else normalizeJapaneseOcr(line.text.trim())
+        val text = if (script == RowScript.Latin) line.text else normalizeJapaneseOcr(line.liteTextSource(trim = true).mtSubstring())
         if (text.isBlank()) return@mapIndexedNotNull null
         val box = line.region?.bounds?.takeIf { it.size.width > 0 && it.size.height > 0 }
         val vertical = box != null && box.size.height >= box.size.width * 1.55f && text.count(Char::isJapanese) >= 2
@@ -185,14 +192,26 @@ internal fun groupParagraphs(lines: List<OcrLine>): List<OcrParagraph> {
         }
         return groups.map { members ->
             val first = members.first()
-            if (members.size == 1) return@map OcrParagraph(first.line, listOf(first.index), first.vertical)
-            val text = members.map { it.line.text }.reduce(::joinRows)
+            if (members.size == 1) {
+                return@map OcrParagraph(first.line, listOf(first.index), first.vertical, lines[first.index].liteTextSource())
+            }
+            val text = members.map { it.line.text }.reduce { before, after ->
+                before + rowSeparator(before, after) + after
+            }
+            val source = if (members.all { it.script == RowScript.Other }) {
+                LiteTextSource(members.joinToString("\n") { lines[it.index].text })
+            } else {
+                members.zipWithNext().fold(lines[first.index].liteTextSource(trim = true)) { input, (previous, next) ->
+                    input.join(lines[next.index].liteTextSource(trim = true),
+                        rowSeparator(previous.line.text, next.line.text))
+                }
+            }
             val box = members.mapNotNull(ParagraphRow::box).reduceOrNull(ImageRect::union)
             val line = if (box == null) first.line.copy(text = text) else first.line.copy(
                 text = text, left = box.left.toInt(), top = box.top.toInt(), bottom = box.bottom.toInt(),
                 region = box.quad(), sourceRows = members.size,
             )
-            OcrParagraph(line, members.map(ParagraphRow::index), first.vertical)
+            OcrParagraph(line, members.map(ParagraphRow::index), first.vertical, source)
         }
     }
     val horizontalBands = logicalBands(rows.filterNot(ParagraphRow::vertical))

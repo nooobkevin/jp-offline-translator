@@ -30,6 +30,8 @@ The build enables `GGML_VULKAN=ON` for `arm64-v8a` and `x86_64`. CMake uses the 
 
 Lite (`io.github.nooobkevin.jpoffline.lite`) installs alongside Hy-MT3 and does not ship llama.cpp or use a GGUF. It uses bundled Japanese OCR and Google ML Kit's on-device Japanese → Simplified Chinese or English translation. Lite declares `INTERNET` for explicit language-pack downloads, restricts trusted HTTPS domains for **in-app** HTTPS, and removes the SDK's CCT telemetry transport registration. ML Kit pack downloads use the system `DownloadManager`, which is outside the app's network security config, as is Play services IPC. Lite checks for installed packs and never initiates a download as part of translation.
 
+Automatic translations in Lite are powered by [Google Translate](https://cloud.google.com/translate). See **Settings → Translation help** for the attribution and disclaimer.
+
 For a Lite-only build, run `./gradlew testLiteDebugUnitTest lintLiteDebug assembleLiteDebug`. Only Hy-MT3 depends on the `:hymt-native` CMake build.
 
 1. Select the target and tap **⋮ → 下載離線語言包** while online. Japanese is needed for either target; Simplified Chinese needs a second pack. Downloads are around 30 MB per model and vary by language. Wait for **已就緒**.
