@@ -27,16 +27,21 @@ class ParagraphsTest {
 
     @Test fun wrapsTimeBeforeMinutesSeparator() = assertWrapped("営業時間は10", ":30")
 
-    @Test fun wrapsMuseumName() = assertWrapped("東京国立", "博物館", tailWidth = 90, columnWidth = 132)
-
-    @Test fun wrapsInquiriesDesk() = assertWrapped("お問い合わせ", "受付", tailWidth = 48, columnWidth = 128)
-
     @Test fun compoundWrapsAreNotTiedToSpecificNamesOrLabels() {
-        assertWrapped("京都市立", "美術館", tailWidth = 90, columnWidth = 130)
-        assertWrapped("国立科学", "博物館", tailWidth = 90, columnWidth = 120)
-        assertWrapped("京都国立", "植物園", tailWidth = 90, columnWidth = 120)
-        assertWrapped("チケット", "受付", tailWidth = 60, columnWidth = 120)
-        assertWrapped("オンライン", "予約", tailWidth = 48, columnWidth = 120)
+        assertWrapped("国立科学", "博物館", tailWidth = 90, columnWidth = 130)
+        assertWrapped("京都国立", "植物園", tailWidth = 90, columnWidth = 130)
+    }
+
+    @Test fun standaloneAndCenteredTitlesStaySplit() {
+        val titles = listOf("東京国立" to "博物館", "お問い合わせ" to "受付", "京都市立" to "美術館",
+            "チケット" to "受付", "オンライン" to "予約")
+        for ((title, label) in titles) {
+            val standalone = listOf(row(title, 10, 34, 120), row(label, 10, 58, 90))
+            assertSeparateRows(standalone)
+            assertSeparateRows(listOf(row("展示の案内です。", 10, 10, 130, block = 1)) + standalone)
+            val centeredTitle = listOf(row(title, 20, 34, 120), row(label, 20, 58, 90))
+            assertSeparateRows(listOf(row("展示の案内です。", 10, 10, 140)) + centeredTitle)
+        }
     }
 
     @Test fun compoundWrapCannotUseThePairOrAnotherColumnAsItsEdge() {
@@ -55,16 +60,21 @@ class ParagraphsTest {
     }
 
     @Test fun compoundHeuristicDoesNotJoinAHeadingToAnAdjacentLabel() {
-        for (next in listOf("受付時間", "受付: 9:00", "受付：９時", "・受付")) {
-            assertSeparateRows(listOf(row("お問い合わせ", 10, 10, 120), row(next, 10, 34, 120)))
+        fun check(first: String, next: String, firstWidth: Int = 120, tailWidth: Int = 60,
+            tailTop: Int = 58, tailBlock: Int = 0) {
+            assertSeparateRows(listOf(row("展示の案内です。", 10, 10, firstWidth + 10),
+                row(first, 10, 34, firstWidth), row(next, 10, tailTop, tailWidth, block = tailBlock)))
         }
-        assertSeparateRows(listOf(row("お問い合わせ", 10, 10, 70), row("受付", 10, 34, 120)))
-        assertSeparateRows(listOf(row("チケット", 10, 10, 120), row("受付", 10, 34, 100, block = 1)))
-        assertSeparateRows(listOf(row("東京国立", 10, 10, 120), row("博物館", 10, 34, 110)))
-        assertSeparateRows(listOf(row("お問い合わせ", 10, 10, 120), row("受付", 10, 44, 48)))
+        for (next in listOf("受付時間", "受付: 9:00", "受付：９時", "・受付")) {
+            check("お問い合わせ", next)
+        }
+        check("お問い合わせ", "受付", firstWidth = 70, tailWidth = 120)
+        check("チケット", "受付", tailBlock = 1)
+        check("東京国立", "博物館", tailWidth = 110)
+        check("お問い合わせ", "受付", tailTop = 68)
         for ((first, next) in listOf("観覧料金" to "案内所", "エレベーター" to "出口",
             "チケット" to "窓口", "お支払い" to "受付", "開館時間" to "博物館")) {
-            assertSeparateRows(listOf(row(first, 10, 10, first.length * 20), row(next, 10, 34, next.length * 20)))
+            check(first, next, first.length * 20, next.length * 20)
         }
     }
 

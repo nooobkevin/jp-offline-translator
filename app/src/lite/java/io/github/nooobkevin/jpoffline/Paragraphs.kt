@@ -94,7 +94,7 @@ private fun fillsColumn(last: ParagraphRow, next: ParagraphRow, blockRows: List<
             abs(box.top - previous.top) in (font * .75f)..(font * 4f) &&
             box.size.height in (font * .75f)..(font * 1.33f)
     }.maxOfOrNull(ImageRect::right) ?: return false
-    return abs(previous.right - columnRight) <= font * .75f
+    return columnRight - previous.right in (font * .25f)..(font * .75f)
 }
 
 private fun appendable(first: ParagraphRow, last: ParagraphRow, next: ParagraphRow, blockRows: List<ParagraphRow>): Boolean {

@@ -13,6 +13,9 @@ class RoundNineParagraphTest(private val heading: String, private val label: Str
                 qualityRow(label, 8, 8 + height + height / 5, nextWidth, height))
             assertEquals("$firstWidth → $nextWidth at height $height",
                 listOf(listOf(0), listOf(1)), groupParagraphs(lines).map { it.rows })
+            val prose = qualityRow("見学には予約が必要です。", 8, 8 - height - height / 5, firstWidth, height)
+            assertEquals("$firstWidth → $nextWidth at height $height with matching prose edge",
+                listOf(listOf(0), listOf(1), listOf(2)), groupParagraphs(listOf(prose) + lines).map { it.rows })
         }
         check(120, 110, 20)
         check(70, 100, 20)

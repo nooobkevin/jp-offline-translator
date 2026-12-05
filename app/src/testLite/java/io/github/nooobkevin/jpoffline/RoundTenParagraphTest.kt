@@ -14,6 +14,16 @@ class RoundTenParagraphTest(private val heading: String, private val label: Stri
         }
     }
 
+    @Test fun matchingProseEdgeDoesNotGlueDirectoryLabels() {
+        val headingWidth = heading.length * 20
+        for (tailWidth in listOf(headingWidth / 2, headingWidth * 3 / 4, headingWidth * 17 / 20, label.length * 20).distinct()) {
+            val rows = listOf(qualityRow("見学には予約が必要です。", 8, 8, headingWidth),
+                qualityRow(heading, 8, 32, headingWidth), qualityRow(label, 8, 56, tailWidth))
+            assertEquals("tail width $tailWidth", listOf(listOf(0), listOf(1), listOf(2)),
+                groupParagraphs(rows).map { it.rows })
+        }
+    }
+
     companion object {
         @JvmStatic
         @Parameterized.Parameters(name = "{0} | {1}")
