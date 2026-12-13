@@ -15,14 +15,16 @@ class HyMtRefinerTest {
         assertTrue(first.body.contains("2. 営業時間 10:00-18:00"))
     }
 
-    @Test fun streamingRowParserEmitsEachValidatedRowAsNextRowArrives() {
+    @Test fun streamingRowParserEmitsEachValidatedRowWhenNextRowIsComplete() {
         val emitted = mutableListOf<Pair<Int, String>>()
         val parser = StreamingRowParser(listOf("星見図書館", "入館料：￥1,280", "入口は右側です。")) { idx, text ->
             emitted.add(idx to text)
         }
         parser.append("1. 星见图书馆\n2. 入场费".encodeToByteArray())
+        assertTrue(emitted.isEmpty())
+        parser.append("：￥1,280\n".encodeToByteArray())
         assertEquals(listOf(0 to "星见图书馆"), emitted)
-        parser.append("：￥1,280\n3. 入口在右侧。\n".encodeToByteArray())
+        parser.append("3. 入口在右侧。\n".encodeToByteArray())
         assertEquals(listOf(0 to "星见图书馆", 1 to "入场费：￥1,280"), emitted)
         parser.finish()
         assertEquals(listOf(0 to "星见图书馆", 1 to "入场费：￥1,280", 2 to "入口在右侧。"), emitted)
