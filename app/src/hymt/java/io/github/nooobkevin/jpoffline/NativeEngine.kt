@@ -1,6 +1,5 @@
 package io.github.nooobkevin.jpoffline
 
-import android.os.Process
 import androidx.annotation.Keep
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.sync.Mutex
@@ -42,10 +41,7 @@ internal data class CpuTuning(
 
 internal object ResidentInference {
     val worker = Executors.newSingleThreadExecutor { task ->
-        Thread({
-            Process.setThreadPriority(Process.THREAD_PRIORITY_LESS_FAVORABLE)
-            task.run()
-        }, "JPTranslator-Inference")
+        Thread(task, "JPTranslator-Inference")
     }.asCoroutineDispatcher()
     val engine = NativeEngine()
     val operations = Mutex()

@@ -123,7 +123,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.0")
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("com.google.mlkit:text-recognition-japanese:16.0.1")
-    "hymtImplementation"(project(":hymt-native"))
+    implementation(project(":hymt-native"))
     "liteImplementation"("com.google.mlkit:translate:17.0.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.10.2")
     testImplementation("junit:junit:4.13.2")

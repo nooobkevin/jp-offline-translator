@@ -22,6 +22,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -35,6 +36,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
@@ -47,6 +49,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -91,13 +94,14 @@ internal fun LiteTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xffa8c7fa)), content = content)
 }
 
-private enum class Panel { Packs, Tools, Target, Text, TranslationHelp }
+private enum class Panel { Packs, HyMt, Tools, Target, Text, TranslationHelp }
 
 @Composable
 private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
     val state by model.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { it?.let(model::recognize) }
+    val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(model::importHyMtModel) }
     var cameraGranted by rememberSaveable {
         mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
     }
@@ -115,6 +119,19 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
     LaunchedEffect(opened) {
         delay((1_500 - (SystemClock.elapsedRealtime() - opened)).coerceAtLeast(0))
         model.startWarmup(opened, previewReady = false)
+    }
+    val stage = photo?.refineStage ?: RefineStage.Idle
+    val stageLabel = when {
+        photo == null -> ""
+        photo.showingDraft -> "初稿 · ML Kit"
+        stage is RefineStage.Refining -> "Hy-MT3 精翻中 ${stage.done}/${stage.total}"
+        stage is RefineStage.Refined -> "已精翻 · Hy-MT3"
+        stage is RefineStage.Draft -> if (state.hasHyMtModel) "初稿 · ML Kit" else ""
+        stage is RefineStage.Failed -> "精翻失敗（已保留初稿）"
+        else -> ""
+    }
+    val refineProgress = (stage as? RefineStage.Refining)?.let {
+        if (it.total > 0) it.done.toFloat() / it.total.toFloat() else null
     }
     val controls: @Composable (CameraControls?, @Composable (Modifier) -> Unit) -> Unit = { camera, preview ->
         if (camera?.ready == true && !state.busy) SideEffect { model.startWarmup(opened, previewReady = true) }
@@ -155,6 +172,18 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
             liveEnabled = state.liveEnabled,
             liveShowing = live && camera?.ready == true && state.liveLayer?.overlays?.isNotEmpty() == true,
             onLiveToggle = if (live) model::toggleLive else null,
+            hasHyMtModel = state.hasHyMtModel,
+            stageLabel = stageLabel,
+            stageAccentRefined = photo?.isShowingRefined == true && stage is RefineStage.Refined,
+            refineProgress = refineProgress,
+            isRefining = stage is RefineStage.Refining,
+            hasRefinedContent = photo?.hasRefinedContent == true,
+            showingDraft = photo?.showingDraft == true,
+            showingRefinedOverlay = photo?.isShowingRefined == true,
+            onHyMtSettings = { panel = Panel.HyMt },
+            onRefine = model::refineCurrentPhoto,
+            onCancelRefine = model::cancelRefinement,
+            onToggleDraft = model::toggleDraftView,
         ) { modifier ->
             Box(modifier) {
                 preview(Modifier.matchParentSize())
@@ -186,7 +215,7 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
             controls(camera, preview)
         }
         else -> controls(null) { modifier ->
-            Box(modifier.background(Color(0xff101114)), contentAlignment = androidx.compose.ui.Alignment.Center) {
+            Box(modifier.background(Color(0xff101114)), contentAlignment = Alignment.Center) {
                 OutlinedButton(onClick = { permission.launch(Manifest.permission.CAMERA) }) { Text("Enable camera") }
             }
         }
@@ -209,18 +238,78 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
             Button(onClick = model::download, enabled = !state.packsBusy && !state.ready) { Text("下載離線語言包") }
             TextButton(onClick = model::checkPacks, enabled = !state.packsBusy) { Text("重新檢查") }
         }
+        Panel.HyMt -> ToolsDialog("Hy-MT3 精翻模型", { panel = null }) {
+            Text(
+                if (state.hasHyMtModel) "目前模型：${state.hyMtModelLabel}"
+                else "尚未偵測到 GGUF 模型。匯入 Hy-MT3 1.8B（如 $DefaultHyMtModelName）後，即可在拍照後自動進行兩段式本地精翻。",
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { modelPicker.launch(arrayOf("*/*")) },
+                    enabled = !state.importingModel,
+                ) {
+                    Text(if (state.importingModel) "匯入中…" else "匯入 GGUF")
+                }
+                OutlinedButton(onClick = model::refreshHyMtModel, enabled = !state.importingModel) {
+                    Text("重新掃描")
+                }
+            }
+            HorizontalDivider()
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text("拍完自動精翻", style = MaterialTheme.typography.bodyMedium)
+                    Text("先用 ML Kit 秒出初稿，背景以 Hy-MT3 逐段替換", style = MaterialTheme.typography.bodySmall)
+                }
+                Switch(checked = state.autoRefine, onCheckedChange = { model.toggleAutoRefine() })
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text("Vulkan GPU 加速", style = MaterialTheme.typography.bodyMedium)
+                    Text("預設 CPU 最穩；GPU 已啟用 ubatch=128 與幀率讓步", style = MaterialTheme.typography.bodySmall)
+                }
+                Switch(checked = state.hyMtGpu, onCheckedChange = { model.toggleHyMtGpu() })
+            }
+            HorizontalDivider()
+            Text(
+                "也可透過 adb push 將模型放至：\n${model.externalModelDirectory()}",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
         Panel.Tools -> ToolsDialog("Benchmark & system probe", { panel = null }) {
             BenchmarkPanel(state, model)
         }
         Panel.Text -> ToolsDialog("Translate Japanese text", { panel = null }) {
-            OutlinedTextField(state.text, model::text, Modifier.fillMaxWidth(), enabled = !state.busy,
-                label = { Text("日本語") })
-            Button(onClick = model::translateText, enabled = !state.busy && state.ready && state.text.isNotBlank()) {
-                Text("Translate to ${state.target.cameraLabel}")
+            OutlinedTextField(
+                state.text,
+                model::text,
+                Modifier.fillMaxWidth(),
+                enabled = !state.busy,
+                label = { Text("日本語") },
+            )
+            Button(
+                onClick = model::translateText,
+                enabled = !state.busy && (state.ready || state.hasHyMtModel) && state.text.isNotBlank(),
+            ) {
+                Text(
+                    if (state.textRefining) "Hy-MT3 精翻中…"
+                    else "Translate to ${state.target.cameraLabel}",
+                )
             }
             if (state.output.isNotBlank()) {
                 SelectionContainer { Text(state.output) }
-                GoogleAttribution()
+                if (state.textFromHyMt) {
+                    Text("Hy-MT3 1.8B 本地精翻", style = MaterialTheme.typography.labelSmall)
+                } else {
+                    GoogleAttribution()
+                }
             }
         }
         Panel.TranslationHelp -> ToolsDialog("Translation help", { panel = null }) {

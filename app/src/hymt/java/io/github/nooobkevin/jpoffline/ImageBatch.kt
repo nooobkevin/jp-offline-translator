@@ -113,6 +113,7 @@ internal class ImageBatchReader(
 ) {
     private val pending = ByteArrayOutputStream()
     private val seen = BooleanArray(sources.size)
+    private val emitted = BooleanArray(sources.size)
     private val validated = linkedMapOf<Int, String>()
     private var previous: Int? = null
 
@@ -129,8 +130,24 @@ internal class ImageBatchReader(
         } else {
             readRow()
         }
-        validated.forEach(emit)
+        validated.forEach { (index, text) ->
+            if (!emitted[index]) {
+                emitted[index] = true
+                emit(index, text)
+            }
+        }
         return sources.indices.filterNot(validated::containsKey)
+    }
+
+    private fun flushPrevious() {
+        val prior = previous ?: return
+        if (!emitted[prior]) {
+            val text = validated[prior]
+            if (text != null) {
+                emitted[prior] = true
+                emit(prior, text)
+            }
+        }
     }
 
     private fun readRow() {
@@ -144,7 +161,11 @@ internal class ImageBatchReader(
             invalidatePrevious()
             return
         }
-        if (index !in sources.indices) return
+        flushPrevious()
+        if (index !in sources.indices) {
+            previous = null
+            return
+        }
         previous = index
         if (!seen[index] && text.isNotBlank() && preservesNumbers(sources[index], text)) {
             validated[index] = text
@@ -217,16 +238,17 @@ private fun batchPrompt(
             ImagePrompt(prefix, "\n$terminology$nearby$numbered $brand\n\n$input", cap)
         }
         ImagePromptMode.Delimiters, ImagePromptMode.Structured -> {
-            val prefix = if (zh != null) "【背景信息】\n" else "[Background Information]\n"
+            val header = if (zh != null) "【背景信息】\n" else "[Background Information]\n"
             val task = if (zh != null) "请结合背景信息将以下文本翻译为$zh。" else
                 "Please translate the following text into ${target.label}, taking the provided background information into consideration."
             val source = if (zh != null) "【待翻译文本】" else "[Source Text]"
             val description = if (zh != null) "相邻编号行来自同一张图片。" else "Adjacent numbered lines come from the same image."
+            val prefix = "$header$description\n$numbered $brand\n$preserveDelimiter"
             val retryGuidance = if (!retry) "" else if (zh != null) {
                 "只翻译下面列出的行，保留原有数字，不要补全残缺内容。\n"
             } else "Translate only the listed rows. Keep the original digits and do not fill in missing text.\n"
-            ImagePrompt(prefix, (background + description).joinToString("\n", postfix = "\n") +
-                "$numbered $brand\n$preserveDelimiter$retryGuidance$terminology\n$task\n\n$source\n$input", cap)
+            val contextLines = if (background.isEmpty()) "" else background.joinToString("\n", postfix = "\n")
+            ImagePrompt(prefix, "$contextLines$retryGuidance$terminology\n$task\n\n$source\n$input", cap)
         }
     }
 }
