@@ -143,7 +143,7 @@ internal class StreamingRowParser(
     private val pendingBytes = ByteArrayOutputStream()
     private val lineBuffer = StringBuilder()
     private val rows = arrayOfNulls<String>(sources.size)
-    private val emitted = BooleanArray(sources.size)
+    private val accepted = arrayOfNulls<String>(sources.size)
     private var activeRow = -1
 
     fun append(bytes: ByteArray) {
@@ -161,7 +161,8 @@ internal class StreamingRowParser(
         }
     }
 
-    fun finish(): List<String?> {
+    fun finish(acceptTail: Boolean = true): List<String?> {
+        if (!acceptTail) return accepted.toList()
         val tail = pendingBytes.toByteArray()
         pendingBytes.reset()
         if (tail.isNotEmpty()) lineBuffer.append(tail.decodeToString())
@@ -170,7 +171,7 @@ internal class StreamingRowParser(
             lineBuffer.setLength(0)
         }
         flushActive()
-        return rows.toList()
+        return accepted.toList()
     }
 
     private fun processLine(rawLine: String) {
@@ -198,10 +199,10 @@ internal class StreamingRowParser(
 
     private fun flushActive() {
         val idx = activeRow
-        if (idx !in rows.indices || emitted[idx]) return
+        if (idx !in rows.indices || accepted[idx] != null) return
         val text = rows[idx]?.trim().orEmpty()
         if (text.isNotEmpty() && digitsCompatible(sources[idx], text)) {
-            emitted[idx] = true
+            accepted[idx] = text
             onRow(idx, text)
         }
     }

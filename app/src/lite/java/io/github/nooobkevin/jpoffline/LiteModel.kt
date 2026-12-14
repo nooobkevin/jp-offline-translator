@@ -23,7 +23,10 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -49,8 +52,31 @@ internal sealed interface RefineStage {
     data object Idle : RefineStage
     data object Draft : RefineStage
     data class Refining(val done: Int, val total: Int) : RefineStage
+    data class Partial(val done: Int, val total: Int) : RefineStage
     data object Refined : RefineStage
     data class Failed(val reason: String) : RefineStage
+}
+
+internal fun completedRefineStage(done: Int, total: Int, hitLimit: Boolean, interrupted: Boolean): RefineStage = when {
+    done == 0 -> RefineStage.Failed("沒有可用的精翻結果")
+    done < total || hitLimit || interrupted -> RefineStage.Partial(done, total)
+    else -> RefineStage.Refined
+}
+
+internal data class RefineUpdate(val requests: List<String>, val stage: RefineStage)
+
+internal suspend fun publishRefineUpdates(
+    publish: suspend (RefineUpdate) -> Unit,
+    refine: suspend ((RefineUpdate) -> Unit) -> RefineUpdate,
+): Unit = coroutineScope {
+    val updates = Channel<RefineUpdate>(Channel.CONFLATED)
+    launch { for (update in updates) publish(update) }
+    try {
+        val final = refine { updates.trySend(it) }
+        updates.send(final)
+    } finally {
+        updates.close()
+    }
 }
 
 internal data class LitePhoto(
@@ -71,7 +97,7 @@ internal data class LitePhoto(
     val hasRefinedContent: Boolean get() = refinedTranslated.isNotEmpty()
     val isShowingRefined: Boolean
         get() = !showingDraft && hasRefinedContent &&
-            (refineStage is RefineStage.Refined || refineStage is RefineStage.Refining)
+            (refineStage is RefineStage.Refined || refineStage is RefineStage.Refining || refineStage is RefineStage.Partial)
 }
 
 internal data class LiteState(
@@ -149,8 +175,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
     private var generation = 0L
     private var drawToken = 0L
     private var latestCapture: Capture? = null
-    private var latestPhotoPlan: Pair<Long, LiteTextPlan>? = null
-    private var latestDraftRequests: Pair<Long, List<String>>? = null
+    private var latestPhotoDraft: PhotoDraft? = null
     private var pendingDraw: Pair<Long, CompletableDeferred<Long>>? = null
     private var opened = -1L
     private var previewMs = -1L
@@ -575,8 +600,6 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
             PhotoPacks.Ready -> translatePhoto(photo, LiteRuntime.engine, capture, plan = plan)
             PhotoPacks.Unavailable -> {
                 if (mutable.value.hasHyMtModel) {
-                    latestPhotoPlan = photo.id to plan
-                    latestDraftRequests = photo.id to plan.requests
                     startRefinement(photo, plan, plan.requests)
                 } else {
                     mutable.update { it.copy(status = "Download the offline language packs to translate.") }
@@ -606,9 +629,8 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
             if (plan.requests.isEmpty() || mutable.value.readyFor(photo.target)) {
                 translatePhoto(photo, LiteRuntime.engine, plan = plan)
             } else if (mutable.value.hasHyMtModel) {
-                latestPhotoPlan = photo.id to plan
-                latestDraftRequests = photo.id to plan.requests
-                startRefinement(photo, plan, plan.requests)
+                val seeds = draftFor(photo)?.takeIf { it.plan == plan }?.requests ?: plan.requests
+                startRefinement(photo, plan, seeds)
             } else {
                 mutable.update { it.copy(status = "Download the offline language packs to translate.") }
             }
@@ -622,6 +644,12 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
     private data class PhotoInference(
         val result: LiteResult, val translatedAt: Long, val rowMappingMs: Long, val overlayPrepMs: Long,
     )
+
+    private data class PhotoDraft(
+        val photoId: Long, val target: LiteTarget, val plan: LiteTextPlan, val requests: List<String>,
+    )
+
+    private fun draftFor(photo: LitePhoto) = latestPhotoDraft?.takeIf { it.photoId == photo.id && it.target == photo.target }
 
     private suspend fun translatePhoto(
         photo: LitePhoto,
@@ -649,6 +677,8 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
             token = token,
             draftTranslated = result.lines,
             draftPrepared = prepared,
+            refinedTranslated = emptyList(),
+            refinedPrepared = null,
             refineStage = stage,
             showingDraft = false,
         )
@@ -661,9 +691,8 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
         if (draw != null) pendingDraw = token to draw
         mutable.update { it.copy(photo = translated, status = "") }
         if (draw == null && preparedText.requests.isNotEmpty()) {
-            latestPhotoPlan = translated.id to preparedText
-            val draftPerRequest = extractDraftPerRequest(preparedText, result.lines)
-            latestDraftRequests = translated.id to draftPerRequest
+            val draftPerRequest = result.requestTranslations
+            latestPhotoDraft = PhotoDraft(translated.id, translated.target, preparedText, draftPerRequest)
             val snapshot = mutable.value
             if (snapshot.hasHyMtModel && snapshot.autoRefine) {
                 startRefinement(translated, preparedText, draftPerRequest)
@@ -672,40 +701,27 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
         return PhotoInference(result, done, mappingMs, prepMs)
     }
 
-    private fun extractDraftPerRequest(plan: LiteTextPlan, draftLines: List<String>): List<String> {
-        val fallback = plan.requests.toMutableList()
-        if (draftLines.size != plan.units.size) return fallback
-        val byRequest = HashMap<String, String>(plan.requests.size)
-        for ((unit, line) in plan.units.zip(draftLines)) {
-            val sends = unit.filter(LiteSpan::send)
-            if (sends.size == 1 && unit.size == 1) {
-                byRequest.putIfAbsent(sends.first().text, line)
-            }
-        }
-        return plan.requests.map { byRequest[it] ?: it }
-    }
-
     fun refineCurrentPhoto() {
         val photo = mutable.value.photo ?: return
         if (!mutable.value.hasHyMtModel) return
         if (photo.refineStage is RefineStage.Refining) return
         viewModelScope.launch {
-            val plan = latestPhotoPlan?.takeIf { it.first == photo.id }?.second ?: planPhoto(photo)
+            val draft = draftFor(photo)
+            val plan = draft?.plan ?: planPhoto(photo)
             if (plan.requests.isEmpty()) return@launch
-            val seeds = latestDraftRequests?.takeIf { it.first == photo.id }?.second ?: plan.requests
-            startRefinement(photo, plan, seeds)
+            startRefinement(photo, plan, draft?.requests ?: plan.requests)
         }
     }
 
     fun cancelRefinement() {
         refineGeneration++
-        LiteHyMtRuntime.engine.cancel(true)
         refineJob?.cancel()
+        LiteHyMtRuntime.engine.cancel(true)
         refineJob = null
         mutable.update { state ->
             val current = state.photo ?: return@update state
-            if (current.refineStage !is RefineStage.Refining) return@update state
-            val nextStage = if (current.hasRefinedContent) RefineStage.Refined else RefineStage.Draft
+            val progress = current.refineStage as? RefineStage.Refining ?: return@update state
+            val nextStage = completedRefineStage(progress.done, progress.total, hitLimit = false, interrupted = true)
             state.copy(photo = current.copy(refineStage = nextStage))
         }
     }
@@ -739,6 +755,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
 
     private fun startRefinement(photo: LitePhoto, plan: LiteTextPlan, seedRequests: List<String>) {
         val modelFile = hyMtModelFile ?: return
+        if (mutable.value.photo?.let { it.id == photo.id && it.target == photo.target } != true) return
         val items = plan.requests.mapIndexed { index, source -> HyMtBatchItem(index, source) }
         if (items.isEmpty()) return
         cancelRefinement()
@@ -749,28 +766,28 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
         val config = hyMtConfig(modelFile)
         mutable.update { state ->
             val current = state.photo?.takeIf { it.id == photoId && it.target == photoTarget } ?: return@update state
-            state.copy(photo = current.copy(refineStage = RefineStage.Refining(0, total)))
+            state.copy(photo = current.copy(
+                translated = current.draftTranslated,
+                prepared = current.draftPrepared,
+                token = if (current.prepared !== current.draftPrepared) ++drawToken else current.token,
+                refinedTranslated = emptyList(),
+                refinedPrepared = null,
+                refineStage = RefineStage.Refining(0, total),
+                showingDraft = false,
+            ))
         }
         refineJob = viewModelScope.launch {
-            val merged = seedRequests.toMutableList()
-            var doneCount = 0
-            var lastPublishMs = 0L
-            var dirty = false
-
-            suspend fun publishProgress(force: Boolean) {
-                val t = now()
-                if (!force && (!dirty || t - lastPublishMs < RefineUiThrottleMs)) return
-                lastPublishMs = t
-                dirty = false
-                val snapshot = merged.toList()
-                val restored = plan.restore(snapshot)
-                val overlays = withContext(Dispatchers.Default) {
+            suspend fun publish(update: RefineUpdate) {
+                val rendered = if (update.stage is RefineStage.Failed) null else withContext(Dispatchers.Default) {
+                    val restored = plan.restore(update.requests)
                     val rows = mapLiteRows(photo.image.lines, photo.paragraphs, plan, restored)
-                    prepareFrozenRows(photo.image, rows)
+                    restored to prepareFrozenRows(photo.image, rows)
                 }
                 if (epoch != refineGeneration) return
                 mutable.update { state ->
                     val current = state.photo?.takeIf { it.id == photoId && it.target == photoTarget } ?: return@update state
+                    if (rendered == null) return@update state.copy(photo = current.copy(refineStage = update.stage))
+                    val (restored, overlays) = rendered
                     val nextToken = if (!current.showingDraft) ++drawToken else current.token
                     state.copy(
                         photo = current.copy(
@@ -779,7 +796,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
                             token = nextToken,
                             refinedTranslated = restored,
                             refinedPrepared = overlays,
-                            refineStage = RefineStage.Refining(doneCount, total),
+                            refineStage = update.stage,
                         ),
                     )
                 }
@@ -787,90 +804,56 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
 
             try {
                 val batches = chunkRefineItems(items)
-                withContext(LiteHyMtRuntime.worker) {
-                    LiteHyMtRuntime.operations.withLock {
-                        if (epoch != refineGeneration) return@withLock
-                        LiteHyMtRuntime.engine.cancel(false)
-                        LiteHyMtRuntime.engine.prepare(config)
-                        for (batch in batches) {
-                            if (epoch != refineGeneration || LiteHyMtRuntime.engine.isCancelled()) break
-                            val sources = batch.map(HyMtBatchItem::source)
-                            val prompt = buildRefineBatchPrompt(sources, photoTarget)
-                            val parser = StreamingRowParser(sources) { localIdx, refined ->
-                                val globalIdx = batch[localIdx].index
-                                merged[globalIdx] = refined
-                                doneCount = (doneCount + 1).coerceAtMost(total)
-                                dirty = true
-                                val t = now()
-                                if (t - lastPublishMs >= RefineUiThrottleMs) {
-                                    lastPublishMs = t
-                                    dirty = false
-                                    val snapshot = merged.toList()
-                                    val progressDone = doneCount
-                                    viewModelScope.launch(Dispatchers.Default) {
-                                        if (epoch != refineGeneration) return@launch
-                                        val restored = plan.restore(snapshot)
-                                        val overlays = prepareFrozenRows(
-                                            photo.image,
-                                            mapLiteRows(photo.image.lines, photo.paragraphs, plan, restored),
-                                        )
-                                        if (epoch != refineGeneration) return@launch
-                                        mutable.update { state ->
-                                            val current = state.photo?.takeIf { it.id == photoId && it.target == photoTarget }
-                                                ?: return@update state
-                                            val nextToken = if (!current.showingDraft) ++drawToken else current.token
-                                            state.copy(
-                                                photo = current.copy(
-                                                    translated = if (current.showingDraft) current.translated else restored,
-                                                    prepared = if (current.showingDraft) current.prepared else overlays,
-                                                    token = nextToken,
-                                                    refinedTranslated = restored,
-                                                    refinedPrepared = overlays,
-                                                    refineStage = RefineStage.Refining(progressDone, total),
-                                                ),
-                                            )
+                publishRefineUpdates(::publish) { progress ->
+                    withContext(LiteHyMtRuntime.worker) {
+                        LiteHyMtRuntime.operations.withLock {
+                            ensureActive()
+                            val engine = LiteHyMtRuntime.engine
+                            engine.cancel(false)
+                            ensureActive()
+                            val merged = seedRequests.toMutableList()
+                            var doneCount = 0
+                            var hitLimit = false
+                            var lastPublishMs = 0L
+                            try {
+                                engine.prepare(config)
+                                for (batch in batches) {
+                                    ensureActive()
+                                    if (engine.isCancelled()) break
+                                    val sources = batch.map(HyMtBatchItem::source)
+                                    val prompt = buildRefineBatchPrompt(sources, photoTarget)
+                                    val previousDone = doneCount
+                                    val parser = StreamingRowParser(sources) { localIdx, refined ->
+                                        merged[batch[localIdx].index] = refined
+                                        doneCount++
+                                        val t = now()
+                                        if (t - lastPublishMs >= RefineUiThrottleMs) {
+                                            lastPublishMs = t
+                                            progress(RefineUpdate(merged.toList(), RefineStage.Refining(doneCount, total)))
                                         }
                                     }
+                                    val batchHitLimit = engine.translate(config, prompt.prefix, prompt.body, prompt.cap) { bytes ->
+                                        parser.append(bytes)
+                                    }
+                                    val accepted = parser.finish(acceptTail = !batchHitLimit && !engine.isCancelled())
+                                    doneCount = previousDone + accepted.count { it != null }
+                                    hitLimit = hitLimit || batchHitLimit
                                 }
+                                RefineUpdate(merged, completedRefineStage(doneCount, total, hitLimit, engine.isCancelled()))
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (error: Exception) {
+                                val stage = if (doneCount == 0) RefineStage.Failed(error.message ?: "精翻失敗")
+                                else RefineStage.Partial(doneCount, total)
+                                RefineUpdate(merged, stage)
                             }
-                            LiteHyMtRuntime.engine.translate(config, prompt.prefix, prompt.body, prompt.cap) { bytes ->
-                                parser.append(bytes)
-                            }
-                            parser.finish()
-                            publishProgress(force = true)
                         }
                     }
                 }
-                if (epoch == refineGeneration) {
-                    val finalRestored = plan.restore(merged)
-                    val finalOverlays = withContext(Dispatchers.Default) {
-                        prepareFrozenRows(photo.image, mapLiteRows(photo.image.lines, photo.paragraphs, plan, finalRestored))
-                    }
-                    mutable.update { state ->
-                        val current = state.photo?.takeIf { it.id == photoId && it.target == photoTarget } ?: return@update state
-                        val nextToken = if (!current.showingDraft) ++drawToken else current.token
-                        state.copy(
-                            photo = current.copy(
-                                translated = if (current.showingDraft) current.translated else finalRestored,
-                                prepared = if (current.showingDraft) current.prepared else finalOverlays,
-                                token = nextToken,
-                                refinedTranslated = finalRestored,
-                                refinedPrepared = finalOverlays,
-                                refineStage = RefineStage.Refined,
-                            ),
-                        )
-                    }
-                }
             } catch (error: CancellationException) {
-                LiteHyMtRuntime.engine.cancel(true)
                 throw error
             } catch (error: Exception) {
-                if (epoch == refineGeneration) {
-                    mutable.update { state ->
-                        val current = state.photo?.takeIf { it.id == photoId && it.target == photoTarget } ?: return@update state
-                        state.copy(photo = current.copy(refineStage = RefineStage.Failed(error.message ?: "精翻失敗")))
-                    }
-                }
+                publish(RefineUpdate(emptyList(), RefineStage.Failed(error.message ?: "精翻失敗")))
             }
         }
     }
@@ -890,8 +873,7 @@ internal class LiteModel(private val app: Application) : AndroidViewModel(app) {
         cancelRefinement()
         pendingDraw = null
         latestCapture = null
-        latestPhotoPlan = null
-        latestDraftRequests = null
+        latestPhotoDraft = null
         mutable.update { it.copy(photo = null, busy = false, status = "") }
     }
 

@@ -126,8 +126,9 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
         photo.showingDraft -> "初稿 · ML Kit"
         stage is RefineStage.Refining -> "Hy-MT3 精翻中 ${stage.done}/${stage.total}"
         stage is RefineStage.Refined -> "已精翻 · Hy-MT3"
+        stage is RefineStage.Partial -> "部分精翻 · Hy-MT3 ${stage.done}/${stage.total}"
         stage is RefineStage.Draft -> if (state.hasHyMtModel) "初稿 · ML Kit" else ""
-        stage is RefineStage.Failed -> "精翻失敗（已保留初稿）"
+        stage is RefineStage.Failed -> if (photo.draftTranslated.isNotEmpty()) "精翻失敗（已保留初稿）" else "精翻失敗"
         else -> ""
     }
     val refineProgress = (stage as? RefineStage.Refining)?.let {

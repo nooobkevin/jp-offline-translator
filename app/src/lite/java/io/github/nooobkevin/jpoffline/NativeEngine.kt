@@ -28,6 +28,7 @@ internal class NativeEngine {
     @Volatile private var cancelled = false
     private var loadedPath = ""
     private var loadedGpu = false
+    private val cpuFallbackPaths = mutableSetOf<String>()
     private var firstGpuDecode = false
     var usingGpu: Boolean = false
         private set
@@ -53,11 +54,12 @@ internal class NativeEngine {
     fun isCancelled(): Boolean = cancelled
 
     fun prepare(config: LiteHyMtConfig): Boolean {
-        if (handle != 0L && loadedPath == config.path && loadedGpu == config.gpu) {
+        val tryGpu = config.gpu && config.path !in cpuFallbackPaths
+        if (handle != 0L && loadedPath == config.path && loadedGpu == tryGpu) {
             return usingGpu
         }
         unload()
-        if (config.gpu) {
+        if (tryGpu) {
             try {
                 load(start(), config.path.encodeToByteArray(), true, config.threads, true, byteArrayOf(), false)
                 loadedPath = config.path
@@ -70,6 +72,7 @@ internal class NativeEngine {
             }
         }
         loadCpu(config)
+        if (tryGpu) cpuFallbackPaths += config.path
         return false
     }
 
@@ -126,6 +129,7 @@ internal class NativeEngine {
                 if (cancelled || !firstGpuDecode) throw error
                 unload()
                 loadCpu(config)
+                cpuFallbackPaths += config.path
                 val stats = translate(
                     start(), promptBytes, config.threads, cap, prefixBytes,
                     config.batchThreads, 256, true, false, true, true, false, 0, sink,
@@ -142,6 +146,7 @@ internal class NativeEngine {
 
     fun close() {
         unload()
+        cpuFallbackPaths.clear()
         loadedPath = ""
         loadedGpu = false
         usingGpu = false
