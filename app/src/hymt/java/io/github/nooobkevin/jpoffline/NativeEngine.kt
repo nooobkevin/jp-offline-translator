@@ -1,6 +1,5 @@
 package io.github.nooobkevin.jpoffline
 
-import android.os.Process
 import androidx.annotation.Keep
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.sync.Mutex
@@ -42,10 +41,7 @@ internal data class CpuTuning(
 
 internal object ResidentInference {
     val worker = Executors.newSingleThreadExecutor { task ->
-        Thread({
-            Process.setThreadPriority(Process.THREAD_PRIORITY_LESS_FAVORABLE)
-            task.run()
-        }, "JPTranslator-Inference")
+        Thread(task, "JPTranslator-Inference")
     }.asCoroutineDispatcher()
     val engine = NativeEngine()
     val operations = Mutex()
@@ -84,7 +80,27 @@ internal object ResidentInference {
     }
 }
 
-internal class NativeEngine {
+internal data class NativeSetup(
+    val path: String, val config: RunConfig, val cpuCacheDirectory: String, val overlapCacheVerify: Boolean = false,
+)
+
+internal data class NativeTranslation(
+    val prompt: String,
+    val threads: Int,
+    val cap: Int,
+    val prefix: String,
+    val tuning: CpuTuning,
+    val greedy: Boolean,
+    val detailed: Boolean,
+    val warmMode: WarmMode,
+    val onCpuFallback: (BackendStatus.Cpu) -> Unit,
+    val sink: NativeEngine.TokenSink,
+)
+
+internal class NativeEngine : BlockingTranslationEngine<NativeSetup, BackendStatus, NativeTranslation, InferenceStats> {
+    override val id = 0
+    override fun supports(setup: NativeSetup): Boolean = setup.path.isNotBlank()
+
     private var handle = 0L
     @Volatile private var cancelled = false
     private val backend = BackendSelection()
@@ -118,9 +134,9 @@ internal class NativeEngine {
     fun isResident(path: String, config: RunConfig) =
         backend.isResident(path, config.backend, config.extraCpuBuffers)
 
-    fun load(path: String, config: RunConfig, cpuCacheDirectory: String, overlapCacheVerify: Boolean = false): BackendStatus {
+    override fun prepare(setup: NativeSetup): BackendStatus = with(setup) {
         cacheDirectory = cpuCacheDirectory
-        return backend.load(
+        backend.load(
             path, config.backend, false, ::isCancelled,
             loadCpu = { loadCpu(path, config.threads, config.extraCpuBuffers, overlapCacheVerify) },
             loadVulkan = {
@@ -175,14 +191,16 @@ internal class NativeEngine {
         warmMode: WarmMode = WarmMode.DEFAULT,
         onCpuFallback: (BackendStatus.Cpu) -> Unit,
         sink: TokenSink,
-    ): InferenceStats {
+    ): InferenceStats = translate(NativeTranslation(prompt, threads, cap, prefix, tuning, greedy, detailed, warmMode, onCpuFallback, sink))
+
+    override fun translate(input: NativeTranslation): InferenceStats = with(input) {
         val body = prompt.encodeToByteArray()
         val sharedPrefix = prefix.encodeToByteArray()
         val stats = backend.translate(::isCancelled, ::unload, { loadCpu(it, threads) }, onCpuFallback, sink::onBytes) { emit ->
             translate(start(), body, threads, cap, sharedPrefix, tuning.batchThreads, tuning.microbatch,
                 tuning.residentPool, tuning.bigCores, tuning.flashAuto, greedy, detailed, warmMode.nativeCode, TokenSink(emit))
         }
-        return InferenceStats(
+        InferenceStats(
             stats[0], stats[1], stats[2], stats[3] != 0.0, stats[4].toInt(), stats[5].toInt(),
             stats[6], stats[7], stats[8].toInt(), stats[9], stats[10], stats[11], stats[12], stats[13],
             stats.copyOfRange(16, stats.size), stats[14].toInt(), stats[15].toInt(),

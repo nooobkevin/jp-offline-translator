@@ -83,6 +83,20 @@ class ImageBatchTest {
     }
 
     @Test
+    fun waitsForBatchEndEvenAfterAnotherNumberedRowArrives() {
+        val entries = mutableListOf<Pair<Int, String>>()
+        val reader = ImageBatchReader(listOf("領収書", "合計", "商品 10点")) { index, text -> entries += index to text }
+        reader.accept("1. 收據\n".encodeToByteArray())
+        assertTrue(entries.isEmpty())
+        reader.accept("2. 合計\n".encodeToByteArray())
+        assertTrue(entries.isEmpty())
+        reader.accept("3. 商品 10 件".encodeToByteArray())
+        assertTrue(entries.isEmpty())
+        assertEquals(emptyList<Int>(), reader.finish(false))
+        assertEquals(listOf(0 to "收據", 1 to "合計", 2 to "商品 10 件"), entries)
+    }
+
+    @Test
     fun findsMissingAmbiguousTruncatedAndNumberChangingRows() {
         val sources = List(8) { "領収書" } + "商品 10点"
         val valid = (List(8) { "${it + 1}. Receipt" } + "9. 10 items").joinToString("\n")
@@ -134,8 +148,9 @@ class ImageBatchTest {
             false
         }) { index, text -> outputs[index] = text }
         assertEquals(2, prompts.size)
-        assertEquals("【背景信息】\n", prompts.first().prefix)
-        assertTrue(prompts.first().body.contains("\n\n请结合背景信息将以下文本翻译为繁体中文。\n\n【待翻译文本】\n"))
+        assertEquals("【背景信息】\n相邻编号行来自同一张图片。\n保留所有行号，逐行翻译，不要合并或添加行。 未知的品牌名请保留原文。\n", prompts.first().prefix)
+        val firstPrompt = prompts.first()
+        assertTrue((firstPrompt.prefix + firstPrompt.body).contains("\n\n请结合背景信息将以下文本翻译为繁体中文。\n\n【待翻译文本】\n"))
         assertEquals("1. 改札\n2. 出口", prompts.last().body.substringAfterLast("【待翻译文本】\n"))
         assertEquals(listOf("車站", "驗票口", "出口", "入口"), outputs.values.toList())
         assertEquals(ImageBatchResult(1, 1, 2, false), result)
@@ -181,8 +196,9 @@ class ImageBatchTest {
             fits = { it.body.substringAfterLast("【待翻译文本】\n").lines().size <= 2 }) { index, text ->
             if (index == 2) assertEquals("实收　￥500", text)
         }
-        assertEquals("【背景信息】\n", prompt?.prefix)
-        val body = checkNotNull(prompt).body
+        val request = checkNotNull(prompt)
+        assertTrue(request.prefix.startsWith("【背景信息】\n"))
+        val body = request.body
         assertTrue(body.contains("前の行\n後の行"))
         assertTrue(body.contains("参考下面的翻译：\nお預り 翻译成 实收"))
         assertTrue(body.contains("キャンメイク 翻译成 CANMAKE"))

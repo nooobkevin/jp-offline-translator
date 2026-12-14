@@ -3,7 +3,9 @@ package io.github.nooobkevin.jpoffline
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -29,6 +31,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -50,6 +53,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.graphics.withSave
 import kotlin.math.abs
 
@@ -59,6 +63,7 @@ internal fun ImageOverlay(
     image: OcrImage,
     translations: Map<Int, String>,
     enabled: Boolean,
+    attribution: (@Composable () -> Unit)? = null,
     onViewport: (ImageRect?) -> Unit,
 ) {
     key(image.bitmap) {
@@ -78,12 +83,7 @@ internal fun ImageOverlay(
                 label = { Text("Translation") },
             )
         }
-        val backgrounds = remember(image) {
-            layoutLineBoxes(image.lines.map { it.region }, image.bitmap.imageSize).map { box ->
-                val color = sampleLineBackground(box.bounds, image.bitmap.width, image.bitmap.height, image.bitmap::getPixel)
-                box to color
-            }
-        }
+        val backgrounds = remember(image) { overlayBackgrounds(image) }
         val labels = remember(showOverlay, backgrounds, translations) {
             if (showOverlay) backgrounds.mapNotNull { (box, color) ->
                 translations[box.index]?.let { OverlayLabel(box, it, color) }
@@ -94,6 +94,7 @@ internal fun ImageOverlay(
             if (selection == null) selected = null
         }
         OverlayPreview(image.bitmap, labels, showOverlay, selection, onViewport) { selected = it }
+        if (showOverlay) attribution?.invoke()
         if (selection != null) translations[selection.index]?.let { translation ->
             val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
             ModalBottomSheet(onDismissRequest = { selected = null }) {
@@ -111,6 +112,7 @@ internal fun ImageOverlay(
                             Text(image.lines[selection.index].text)
                             Text("Translation", style = MaterialTheme.typography.labelLarge)
                             Text(translation)
+                            attribution?.invoke()
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -126,53 +128,108 @@ internal fun ImageOverlay(
     }
 }
 
-private data class OverlayLabel(val box: OverlayLineBox, val text: String, val background: Int)
+internal fun overlayBackgrounds(image: OcrImage) =
+    if (image.bitmap.isRecycled) emptyList() else layoutLineBoxes(image.lines.map { it.region }, image.bitmap.imageSize).map { box ->
+        box to sampleLineBackground(box.bounds, image.bitmap.width, image.bitmap.height, image.bitmap::getPixel)
+    }
+
+internal data class OverlayLabel(val box: OverlayLineBox, val text: String, val background: Int)
+
+private fun memoizeOverlayLayout(layout: (Float) -> List<PreparedOverlay>): (Float) -> List<PreparedOverlay> {
+    var lastFloor = Float.NaN
+    var overlays = emptyList<PreparedOverlay>()
+    return { floor ->
+        if (floor != lastFloor) {
+            overlays = layout(floor)
+            lastFloor = floor
+        }
+        overlays
+    }
+}
 
 @Composable
-private fun OverlayPreview(
+internal fun OverlayPreview(
     bitmap: Bitmap,
     labels: List<OverlayLabel>,
     showOverlay: Boolean,
     selection: OverlayLineBox?,
     onViewport: (ImageRect?) -> Unit,
+    modifier: Modifier = Modifier.fillMaxWidth().height(340.dp),
+    drawToken: Long = 0,
+    layoutFrozen: ((Float) -> List<PreparedOverlay>)? = null,
+    onPhotoDrawn: () -> Unit = {},
+    onOverlayDrawn: () -> Unit = {},
     onTap: (Int) -> Unit,
 ) {
-    var zoom by remember { mutableFloatStateOf(1f) }
-    var pan by remember { mutableStateOf(Offset.Zero) }
+    if (bitmap.isRecycled) return
+    val image = bitmap.imageSize
+    val saveTransform = layoutFrozen != null
+    val frozenLayout = remember(bitmap, layoutFrozen) { layoutFrozen?.let(::memoizeOverlayLayout) }
+    val zoomState = if (!saveTransform) remember { mutableFloatStateOf(1f) }
+        else rememberSaveable { mutableFloatStateOf(1f) }
+    var zoom by zoomState
+    val layoutZoom by remember(zoomState) { derivedStateOf { frozenLayoutZoom(zoom) } }
+    val panXState = if (!saveTransform) remember { mutableFloatStateOf(0f) }
+        else rememberSaveable { mutableFloatStateOf(0f) }
+    val panYState = if (!saveTransform) remember { mutableFloatStateOf(0f) }
+        else rememberSaveable { mutableFloatStateOf(0f) }
+    var panX by panXState
+    var panY by panYState
     var viewport by remember { mutableStateOf(IntSize.Zero) }
     val view = ImageSize(viewport.width.toFloat(), viewport.height.toFloat())
-    val visible = fitImage(bitmap.imageSize, view, zoom).visibleRect(view, ImagePoint(pan.x, pan.y))
+    fun fitScale(view: ImageSize) = fitImage(image, view).scale
+    fun limits(view: ImageSize, zoom: Float) = fitImage(image, view, zoom).panLimits(view)
+    fun clampPan(candidate: ImagePoint, view: ImageSize, zoom: Float): ImagePoint {
+        val (maxX, maxY) = limits(view, zoom)
+        return ImagePoint(candidate.x.coerceIn(-maxX, maxX), candidate.y.coerceIn(-maxY, maxY))
+    }
+    fun panScale(view: ImageSize) = if (saveTransform) fitScale(view) else 1f
+    fun pan(view: ImageSize, zoom: Float): ImagePoint {
+        val scale = panScale(view)
+        return clampPan(ImagePoint(panX * scale, panY * scale), view, zoom)
+    }
+    val visible = fitImage(image, view, zoom).visibleRect(view, pan(view, zoom))
     SideEffect { onViewport(visible) }
-    fun panLimits(scale: Float): ImagePoint {
-        val view = ImageSize(viewport.width.toFloat(), viewport.height.toFloat())
-        return fitImage(bitmap.imageSize, view, scale).panLimits(view)
-    }
-    fun clampPan(candidate: Offset, scale: Float): Offset {
-        val (maxX, maxY) = panLimits(scale)
-        return Offset(candidate.x.coerceIn(-maxX, maxX), candidate.y.coerceIn(-maxY, maxY))
-    }
     val gestures = rememberTransformableState { zoomChange, panChange, _ ->
         val next = (zoom * zoomChange).coerceIn(1f, 8f)
-        pan = clampPan(pan * (next / zoom) + panChange, next)
+        val view = ImageSize(viewport.width.toFloat(), viewport.height.toFloat())
+        val previous = pan(view, zoom)
+        val scale = panScale(view)
+        val adjusted = clampPan(ImagePoint(previous.x * next / zoom + panChange.x,
+            previous.y * next / zoom + panChange.y), view, next)
+        if (scale > 0) {
+            panX = adjusted.x / scale
+            panY = adjusted.y / scale
+        }
         zoom = next
     }
     val hitTest by rememberUpdatedState<(Offset) -> Unit> { tap ->
         val view = ImageSize(viewport.width.toFloat(), viewport.height.toFloat())
-        val fit = fitImage(bitmap.imageSize, view, zoom)
-        hitOverlayLine(labels.map { it.box }, fit, ImagePoint(pan.x, pan.y), ImagePoint(tap.x, tap.y))?.let(onTap)
+        val fit = fitImage(image, view, zoom)
+        hitOverlayLine(labels.map { it.box }, fit, pan(view, zoom), ImagePoint(tap.x, tap.y))?.let(onTap)
     }
     val selectionColor = MaterialTheme.colorScheme.primary.toArgb()
+    val firstDraw = remember(drawToken) { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val firstPhotoDraw = remember(bitmap) { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val notifyPhoto by rememberUpdatedState(onPhotoDrawn)
+    val notify by rememberUpdatedState(onOverlayDrawn)
     Box(
-        Modifier.fillMaxWidth().height(340.dp).clipToBounds()
+        modifier.clipToBounds()
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .onSizeChanged {
                 viewport = it
-                pan = clampPan(pan, zoom)
+                if (!saveTransform) {
+                    val view = ImageSize(it.width.toFloat(), it.height.toFloat())
+                    val clamped = pan(view, zoom)
+                    panX = clamped.x
+                    panY = clamped.y
+                }
             }
             .transformable(
                 gestures,
                 canPan = { delta ->
-                    val (maxX, maxY) = panLimits(zoom)
+                    val view = ImageSize(viewport.width.toFloat(), viewport.height.toFloat())
+                    val (maxX, maxY) = limits(view, zoom)
                     if (abs(delta.x) > abs(delta.y)) maxX > 0.5f else maxY > 0.5f
                 },
                 lockRotationOnZoomPan = true,
@@ -181,51 +238,80 @@ private fun OverlayPreview(
             .semantics { contentDescription = if (showOverlay) "Image with translation overlay" else "Original image" }
             .drawWithCache {
                 val view = ImageSize(size.width, size.height)
-                val imageRect = RectF(0f, 0f, bitmap.width.toFloat(), bitmap.height.toFloat())
+                val imageRect = RectF(0f, 0f, image.width, image.height)
                 val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-                val background = Paint()
-                val overlays = labels.map(::prepareOverlay)
+                val background = Paint(Paint.ANTI_ALIAS_FLAG)
+                val scale = fitScale(view)
+                val overlays = if (!showOverlay || scale <= 0f) emptyList()
+                    else frozenLayout?.invoke(11.sp.toPx() / (scale * layoutZoom)) ?: labels.map(::prepareOverlay)
                 val selectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = selectionColor
                     style = Paint.Style.STROKE
                 }
                 onDrawBehind {
-                    val fit = fitImage(bitmap.imageSize, view, zoom)
+                    if (bitmap.isRecycled) return@onDrawBehind
+                    val fit = fitImage(image, view, zoom)
+                    val pan = pan(view, zoom)
                     val canvas = drawContext.canvas.nativeCanvas
                     canvas.withSave {
                         translate(fit.bounds.left + pan.x, fit.bounds.top + pan.y)
                         scale(fit.scale, fit.scale)
                         clipRect(imageRect)
                         drawBitmap(bitmap, null, imageRect, bitmapPaint)
-                        overlays.forEach { overlay ->
-                            val (left, top, right, bottom) = overlay.label.box.bounds
-                            withSave {
-                                clipRect(left, top, right, bottom)
-                                background.color = overlay.label.background
-                                drawRect(left, top, right, bottom, background)
-                                drawText(
-                                    overlay.text,
-                                    left + (right - left) * 0.02f,
-                                    (top + bottom) / 2f + overlay.baselineOffset,
-                                    overlay.ink,
-                                )
-                            }
-                        }
+                        overlays.forEach { drawPreparedOverlay(it, background) }
                         selection?.bounds?.let { (left, top, right, bottom) ->
                             selectionPaint.strokeWidth = 2.dp.toPx() / fit.scale
                             drawRect(left, top, right, bottom, selectionPaint)
                         }
                     }
+                    if (firstPhotoDraw.compareAndSet(false, true)) notifyPhoto()
+                    if (overlays.isNotEmpty() && firstDraw.compareAndSet(false, true)) notify()
                 }
             },
     )
 }
+internal data class PreparedOverlay(
+    val label: OverlayLabel, val text: String, val ink: Paint, val baselineOffset: Float,
+    val paragraph: android.text.StaticLayout? = null,
+    val placement: OverlayPlacement? = null,
+)
 
-private data class PreparedOverlay(val label: OverlayLabel, val text: String, val ink: Paint, val baselineOffset: Float)
+internal data class OverlayPlacement(val clip: Path, val transform: Matrix, val size: ImageSize)
+
+internal fun android.graphics.Canvas.drawPreparedOverlay(overlay: PreparedOverlay, background: Paint) {
+    val placement = overlay.placement
+    if (placement != null) {
+        background.isAntiAlias = true
+        background.color = overlay.label.background
+        drawPath(placement.clip, background)
+        withSave {
+            clipPath(placement.clip)
+            concat(placement.transform)
+            val layout = checkNotNull(overlay.paragraph)
+            translate(placement.size.width * .04f, (placement.size.height - layout.height) / 2f)
+            layout.draw(this)
+        }
+        return
+    }
+    val (left, top, right, bottom) = overlay.label.box.bounds
+    withSave {
+        clipRect(left, top, right, bottom)
+        background.color = overlay.label.background
+        drawRect(left, top, right, bottom, background)
+        val paragraph = overlay.paragraph
+        if (paragraph == null) {
+            drawText(overlay.text, left + (right - left) * 0.02f,
+                (top + bottom) / 2f + overlay.baselineOffset, overlay.ink)
+        } else {
+            translate(left + (right - left) * .04f, (top + bottom - paragraph.height) / 2f)
+            paragraph.draw(this)
+        }
+    }
+}
 
 private val lineWhitespace = Regex("\\s+")
 
-private fun prepareOverlay(label: OverlayLabel): PreparedOverlay {
+internal fun prepareOverlay(label: OverlayLabel): PreparedOverlay {
     val bounds = label.box.bounds
     val text = label.text.replace(lineWhitespace, " ")
     val ink = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {

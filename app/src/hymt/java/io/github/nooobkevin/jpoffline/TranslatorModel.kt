@@ -32,6 +32,7 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 private const val MODEL_NAME = "Hy-MT3-1.8B-Q4_K_M.gguf"
 private const val BENCHMARK_TEXT = "すみません、駅はどこですか？"
@@ -265,7 +266,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         checkCancelled()
         val start = SystemClock.elapsedRealtimeNanos()
         val recognizer = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
-        val completedAt = if (onOcrMs == null) null else java.util.concurrent.atomic.AtomicLong()
+        val completedAt = if (onOcrMs == null) null else AtomicLong()
         val result = try {
             val task = recognizer.process(InputImage.fromBitmap(bitmap, 0))
             if (completedAt != null) {
@@ -278,22 +279,7 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         }
         onOcrMs?.invoke(((completedAt?.get()?.takeIf { it > 0 } ?: SystemClock.elapsedRealtimeNanos()) - start) / 1e6)
         checkCancelled()
-        val rawLines = result.textBlocks.flatMapIndexed { block, recognizedBlock -> recognizedBlock.lines.map { line ->
-            val box = line.boundingBox
-            val bounds = box?.let {
-                ImageRect(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat())
-            }
-            val corners = line.cornerPoints.orEmpty().map { ImagePoint(it.x.toFloat(), it.y.toFloat()) }
-            OcrLine(
-                line.text,
-                box?.left ?: corners.minOfOrNull { it.x.toInt() } ?: 0,
-                box?.top ?: corners.minOfOrNull { it.y.toInt() } ?: 0,
-                box?.bottom ?: corners.maxOfOrNull { it.y.toInt() } ?: 0,
-                overlayRegion(bounds, corners),
-                block,
-            )
-        } }
-        return layoutOcr(rawLines, bitmap.imageSize).map(OcrUnit::line)
+        return layoutOcr(result.toOcrLines(wholeBlocks = false), bitmap.imageSize).map(OcrUnit::line)
     }
 
     private suspend fun recognizeBitmap(bitmap: Bitmap, autoTranslate: Boolean) {
@@ -716,7 +702,10 @@ class TranslatorModel(private val app: Application) : AndroidViewModel(app) {
         val file = checkNotNull(modelFile()) { "No GGUF found. Import the model or use adb push." }
         return try {
             if (config.extraCpuBuffers && !directory.isDirectory) directory.mkdirs()
-            engine.load(file.absolutePath, config, directory.absolutePath.takeIf { directory.isDirectory }.orEmpty(), overlapCacheVerify)
+            engine.prepare(NativeSetup(
+                file.absolutePath, config, directory.absolutePath.takeIf { directory.isDirectory }.orEmpty(),
+                overlapCacheVerify,
+            ))
         } finally {
             update { it.copy(actualBackend = engine.actualBackend?.format(arm64)) }
         }
