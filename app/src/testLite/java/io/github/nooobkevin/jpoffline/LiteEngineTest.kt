@@ -89,6 +89,25 @@ class LiteEngineTest {
         assertTrue(backend.downloads.isEmpty())
     }
 
+    @Test fun partialRefinementKeepsMlKitDraftForUnrefinedSpansInMixedParagraphs() = runBlocking {
+        val plan = LiteTextPlan(listOf(
+            listOf(LiteSpan("入口はこちら", send = true), LiteSpan(" Café ", verbatim = true),
+                LiteSpan("お帰りは右へ", send = true)),
+            listOf(LiteSpan("お帰りは右へ", send = true)),
+        ))
+        val backend = object : LiteBackend by Backend() {
+            override suspend fun translate(target: LiteTarget, lines: List<String>): List<String> {
+                assertEquals(listOf("入口はこちら", "お帰りは右へ"), lines)
+                return listOf("入口在這裡", "離開請往右")
+            }
+        }
+        val draft = MlKitEngine(backend).translatePrepared(LiteTarget.Chinese, plan)
+        val merged = draft.requestTranslations.toMutableList()
+        assertEquals(draft.lines, plan.restore(merged))
+        merged[0] = "請由此進入"
+        assertEquals(listOf("請由此進入 Café 離開請往右", "離開請往右"), plan.restore(merged))
+    }
+
     @Test fun cancellingPackWorkDoesNotReportFailure() {
         val statuses = mutableListOf<PackStatus>()
         val backend = object : LiteBackend by Backend() {

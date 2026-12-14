@@ -44,7 +44,9 @@ internal interface LiteBackend {
 }
 
 internal data class LiteInput(val target: LiteTarget, val lines: List<String>)
-internal data class LiteResult(val lines: List<String>, val elapsedMs: Long)
+internal data class LiteResult(
+    val lines: List<String>, val elapsedMs: Long, val requestTranslations: List<String> = emptyList(),
+)
 internal typealias LiteEngine = SuspendingTranslationEngine<LiteTarget, Set<LanguagePack>, LiteInput, LiteResult>
 
 internal class MlKitEngine(private val backend: LiteBackend) : LiteEngine {
@@ -71,7 +73,7 @@ internal class MlKitEngine(private val backend: LiteBackend) : LiteEngine {
     suspend fun translatePrepared(target: LiteTarget, plan: LiteTextPlan): LiteResult {
         val start = System.nanoTime()
         val translated = if (plan.requests.isEmpty()) emptyList() else backend.translate(target, plan.requests)
-        return LiteResult(plan.restore(translated), (System.nanoTime() - start) / 1_000_000)
+        return LiteResult(plan.restore(translated), (System.nanoTime() - start) / 1_000_000, translated)
     }
 }
 
