@@ -136,6 +136,22 @@ class BackendSelectionTest {
         assertEquals(BackendStatus.Vulkan("Vulkan"), selection.actual)
     }
 
+    @Test fun firstGpuDecodeStreamsLiveAfterInitialChunk() {
+        val selection = BackendSelection()
+        val sink = mutableListOf<String>()
+        var sawLiveEmit = false
+        selection.load("model", BackendPreference.GPU, false, { false }, { error("Unexpected CPU load") }, { "Vulkan" })
+        selection.translate({ false }, ::unexpected, { unexpected() }, { unexpected() }, { sink += it.decodeToString() }) { emit ->
+            emit("first".encodeToByteArray())
+            assertEquals(emptyList<String>(), sink)
+            emit("second".encodeToByteArray())
+            sawLiveEmit = sink == listOf("first", "second")
+            emit("third".encodeToByteArray())
+        }
+        assertEquals(true, sawLiveEmit)
+        assertEquals(listOf("first", "second", "third"), sink)
+    }
+
     @Test fun unavailableBackendPickerDoesNotRunAnySwitchSideEffects() {
         var switches = 0
         val idle = TranslatorState(backendPreference = BackendPreference.CPU)

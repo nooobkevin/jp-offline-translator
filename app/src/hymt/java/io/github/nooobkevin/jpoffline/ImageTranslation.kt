@@ -2,16 +2,6 @@ package io.github.nooobkevin.jpoffline
 
 import java.text.Normalizer
 
-internal data class OcrLine(
-    val text: String,
-    val left: Int,
-    val top: Int,
-    val bottom: Int,
-    val region: ImageQuad? = null,
-    val block: Int? = null,
-    val sourceRows: Int = 1,
-)
-
 internal fun orderOcrLines(lines: List<OcrLine>): List<OcrLine> {
     val ordered = lines.filter { it.text.isNotBlank() }.sortedWith(compareBy(OcrLine::top, OcrLine::left))
     val rows = mutableListOf<MutableList<OcrLine>>()

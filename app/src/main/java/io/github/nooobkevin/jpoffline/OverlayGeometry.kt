@@ -110,6 +110,8 @@ internal data class ImageFit(val bounds: ImageRect, val scale: Float) {
     }
 }
 
+internal fun frozenLayoutZoom(zoom: Float): Float = (zoom * 4).toInt() / 4f
+
 internal fun fitImage(bitmap: ImageSize, viewport: ImageSize, zoom: Float = 1f): ImageFit {
     val scale = min(viewport.width / bitmap.width, viewport.height / bitmap.height) * zoom
     val width = bitmap.width * scale

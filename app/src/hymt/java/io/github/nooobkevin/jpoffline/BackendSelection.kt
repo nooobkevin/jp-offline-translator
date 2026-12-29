@@ -95,10 +95,23 @@ internal class BackendSelection {
         val current = loaded
         if (!firstVulkanDecode || current == null) return decode(sink)
         val pending = ByteArrayOutputStream()
+        var streamedLive = false
         val result = try {
-            decode { pending.write(it) }
+            decode { chunk ->
+                if (streamedLive) {
+                    sink(chunk)
+                } else if (pending.size() == 0) {
+                    pending.write(chunk)
+                } else if (!isCancelled()) {
+                    streamedLive = true
+                    firstVulkanDecode = false
+                    sink(pending.toByteArray())
+                    pending.reset()
+                    sink(chunk)
+                }
+            }
         } catch (failure: IllegalStateException) {
-            if (isCancelled()) throw failure
+            if (isCancelled() || streamedLive) throw failure
             clear()
             unload()
             if (isCancelled()) throw failure
@@ -112,7 +125,7 @@ internal class BackendSelection {
         }
         if (!isCancelled()) {
             firstVulkanDecode = false
-            if (pending.size() > 0) sink(pending.toByteArray())
+            if (!streamedLive && pending.size() > 0) sink(pending.toByteArray())
         }
         return result
     }

@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "JP Offline Translator"
 include(":app")
+include(":hymt-native")

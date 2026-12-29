@@ -48,8 +48,10 @@ if (( count == 0 )); then
     exit 2
 fi
 
-source_dir="$repo_dir/app/src/main/java/io/github/nooobkevin/jpoffline"
-kotlinc "$source_dir"/{ImageBatch,ImageTranslation,OcrLayout,OverlayGeometry,ReceiptGlossary,TranslationText}.kt \
+source_dir="$repo_dir/app/src/hymt/java/io/github/nooobkevin/jpoffline"
+shared_dir="$repo_dir/app/src/main/java/io/github/nooobkevin/jpoffline"
+kotlinc "$source_dir"/{ImageBatch,ImageTranslation,OcrLayout,ReceiptGlossary,TranslationText}.kt \
+    "$shared_dir"/{OverlayGeometry,OcrLine}.kt \
     "$smoke_dir/Regression.kt" -include-runtime -d "$work/regression.jar"
 build_dir="${HOST_SMOKE_BUILD_DIR:-$output/host-build}"
 cmake -S "$smoke_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release > "$work/build.log" 2>&1 ||

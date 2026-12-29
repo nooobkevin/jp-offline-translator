@@ -1,0 +1,12 @@
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors />
+    </base-config>
+    <domain-config>
+        <domain includeSubdomains="false">dl.google.com</domain>
+        <domain includeSubdomains="true">gvt1.com</domain>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
+</network-security-config>

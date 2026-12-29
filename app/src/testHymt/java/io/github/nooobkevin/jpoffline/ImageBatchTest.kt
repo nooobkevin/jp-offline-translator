@@ -73,13 +73,29 @@ class ImageBatchTest {
     }
 
     @Test
-    fun parsesUtf8StreamAndPublishesEveryValidRowAtBatchEnd() {
+    fun parsesUtf8StreamAndStreamsEachValidatedRowWhenNextRowArrives() {
         val entries = mutableListOf<Pair<Int, String>>()
         val reader = ImageBatchReader(listOf("領収書", "商品 10点")) { index, text -> entries += index to text }
-        "1. 收據\n2. 商品 10 件".encodeToByteArray().forEach { reader.accept(byteArrayOf(it)) }
+        "1. 收據\n".encodeToByteArray().forEach { reader.accept(byteArrayOf(it)) }
         assertTrue(entries.isEmpty())
+        "2. 商品 10 件\n".encodeToByteArray().forEach { reader.accept(byteArrayOf(it)) }
+        assertEquals(listOf(0 to "收據"), entries)
         assertEquals(emptyList<Int>(), reader.finish(false))
         assertEquals(listOf(0 to "收據", 1 to "商品 10 件"), entries)
+    }
+
+    @Test
+    fun streamsPreviousRowOnlyAfterNextNumberedRowCompletes() {
+        val entries = mutableListOf<Pair<Int, String>>()
+        val reader = ImageBatchReader(listOf("領収書", "合計", "商品 10点")) { index, text -> entries += index to text }
+        reader.accept("1. 收據\n".encodeToByteArray())
+        assertTrue(entries.isEmpty())
+        reader.accept("2. 合計\n".encodeToByteArray())
+        assertEquals(listOf(0 to "收據"), entries)
+        reader.accept("3. 商品 10 件".encodeToByteArray())
+        assertEquals(listOf(0 to "收據"), entries)
+        assertEquals(emptyList<Int>(), reader.finish(false))
+        assertEquals(listOf(0 to "收據", 1 to "合計", 2 to "商品 10 件"), entries)
     }
 
     @Test
@@ -134,8 +150,9 @@ class ImageBatchTest {
             false
         }) { index, text -> outputs[index] = text }
         assertEquals(2, prompts.size)
-        assertEquals("【背景信息】\n", prompts.first().prefix)
-        assertTrue(prompts.first().body.contains("\n\n请结合背景信息将以下文本翻译为繁体中文。\n\n【待翻译文本】\n"))
+        assertEquals("【背景信息】\n相邻编号行来自同一张图片。\n保留所有行号，逐行翻译，不要合并或添加行。 未知的品牌名请保留原文。\n", prompts.first().prefix)
+        val firstPrompt = prompts.first()
+        assertTrue((firstPrompt.prefix + firstPrompt.body).contains("\n\n请结合背景信息将以下文本翻译为繁体中文。\n\n【待翻译文本】\n"))
         assertEquals("1. 改札\n2. 出口", prompts.last().body.substringAfterLast("【待翻译文本】\n"))
         assertEquals(listOf("車站", "驗票口", "出口", "入口"), outputs.values.toList())
         assertEquals(ImageBatchResult(1, 1, 2, false), result)
@@ -181,8 +198,9 @@ class ImageBatchTest {
             fits = { it.body.substringAfterLast("【待翻译文本】\n").lines().size <= 2 }) { index, text ->
             if (index == 2) assertEquals("实收　￥500", text)
         }
-        assertEquals("【背景信息】\n", prompt?.prefix)
-        val body = checkNotNull(prompt).body
+        val request = checkNotNull(prompt)
+        assertTrue(request.prefix.startsWith("【背景信息】\n"))
+        val body = request.body
         assertTrue(body.contains("前の行\n後の行"))
         assertTrue(body.contains("参考下面的翻译：\nお預り 翻译成 实收"))
         assertTrue(body.contains("キャンメイク 翻译成 CANMAKE"))
@@ -210,7 +228,10 @@ class ImageBatchTest {
             sink(replies.next().encodeToByteArray())
             false
         }) { index, text -> entries += index to text }
-        assertEquals(listOf(2 to "Exit", 0 to "Ticket gate", 1 to "入口"), entries)
+        assertTrue(entries.none { it.first == 0 && it.second == "Ticket" })
+        val finalRows = linkedMapOf<Int, String>()
+        entries.forEach { (index, text) -> finalRows[index] = text }
+        assertEquals(mapOf(0 to "Ticket gate", 1 to "入口", 2 to "Exit"), finalRows)
         assertEquals(ImageBatchResult(1, 1, 2, false, 1), result)
     }
 
