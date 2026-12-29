@@ -174,4 +174,18 @@ class LiteEngineTest {
         assertEquals("35\t1\t0\t-1\t-2", probe.lines()[1])
         assertTrue((lines.drop(1) + probe.lines().drop(1)).flatMap { it.split('\t') }.all { it.toLongOrNull() != null })
     }
+
+    @Test fun traditionalChineseSharesZhPackAndSupportsReverseJapanese() = runBlocking {
+        assertEquals(setOf(LanguagePack.Japanese, LanguagePack.Chinese), LiteTarget.TraditionalChinese.packs)
+        assertTrue(LiteTarget.TraditionalChinese.isChinese)
+        assertFalse(LiteTarget.English.isChinese)
+        val backend = object : LiteBackend by Backend() {
+            override suspend fun translateToJapanese(sourceCode: String, lines: List<String>): List<String> {
+                assertEquals("zh", sourceCode)
+                return lines.map { "ja:$it" }
+            }
+        }
+        val result = MlKitEngine(backend).translateToJapanese("zh", listOf("可以刷卡嗎？", "", "可以刷卡嗎？"))
+        assertEquals(listOf("ja:可以刷卡嗎？", "", "ja:可以刷卡嗎？"), result.lines)
+    }
 }

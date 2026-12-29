@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicInteger
 internal class MlKitBackend(private val workers: Int = 4) : LiteBackend, AutoCloseable {
     private val manager get() = RemoteModelManager.getInstance()
     private val clients = mutableMapOf<LiteTarget, Translator>()
+    private val reverseClients = mutableMapOf<Pair<String, String>, Translator>()
     private val slots = Semaphore(workers)
 
     override suspend fun downloaded(): Set<LanguagePack> {
@@ -41,9 +42,26 @@ internal class MlKitBackend(private val workers: Int = 4) : LiteBackend, AutoClo
             .build())
     }
 
+    @Synchronized
+    private fun reverseClient(sourceCode: String): Translator =
+        reverseClients.getOrPut(sourceCode to LanguagePack.Japanese.code) {
+            Translation.getClient(TranslatorOptions.Builder()
+                .setSourceLanguage(sourceCode)
+                .setTargetLanguage(LanguagePack.Japanese.code)
+                .build())
+        }
+
     override suspend fun translate(target: LiteTarget, lines: List<String>): List<String> {
         if (lines.isEmpty()) return emptyList()
         val client = client(target)
+        return translateBlocks(lines, workers) { line ->
+            slots.withPermit { client.translate(line).await() }
+        }
+    }
+
+    override suspend fun translateToJapanese(sourceCode: String, lines: List<String>): List<String> {
+        if (lines.isEmpty()) return emptyList()
+        val client = reverseClient(sourceCode)
         return translateBlocks(lines, workers) { line ->
             slots.withPermit { client.translate(line).await() }
         }
@@ -53,6 +71,8 @@ internal class MlKitBackend(private val workers: Int = 4) : LiteBackend, AutoClo
     override fun close() {
         clients.values.forEach(Translator::close)
         clients.clear()
+        reverseClients.values.forEach(Translator::close)
+        reverseClients.clear()
     }
 }
 

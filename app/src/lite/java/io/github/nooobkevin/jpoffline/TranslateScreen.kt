@@ -93,6 +93,7 @@ internal fun LensScreen(
     onRefine: (() -> Unit)? = null,
     onCancelRefine: (() -> Unit)? = null,
     onToggleDraft: (() -> Unit)? = null,
+    onStageClick: (() -> Unit)? = null,
     preview: @Composable (Modifier) -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
@@ -168,6 +169,7 @@ internal fun LensScreen(
                         accent = if (stageAccentRefined) emerald else blue,
                         progress = refineProgress,
                         isRefining = isRefining,
+                        onClick = onStageClick,
                     )
                 }
             }
@@ -238,10 +240,26 @@ internal fun LensScreen(
                                 GoogleAttribution()
                             }
                         }
+                    } else if (isRefining && onCancelRefine != null) {
+                        Surface(
+                            color = controlDark,
+                            shape = pillShape,
+                            border = BorderStroke(1.dp, controlBorder),
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TextButton(onClick = onCancelRefine) { Text("停止精翻", color = blue) }
+                            }
+                        }
                     } else if (packNeeded) {
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button(onClick = onPacks) { Text("下載離線語言包") }
-                            if (onHyMtSettings != null) {
+                            if (hasHyMtModel && onRefine != null) {
+                                TextButton(onClick = onRefine) { Text("使用 Hy-MT3 翻譯", color = blue) }
+                            } else if (onHyMtSettings != null) {
                                 TextButton(onClick = onHyMtSettings) { Text("匯入 Hy-MT3", color = blue) }
                             }
                         }
@@ -331,13 +349,14 @@ private fun EngineBadge(label: String, accent: Color, onClick: () -> Unit) {
 }
 
 @Composable
-private fun StagePill(label: String, accent: Color, progress: Float?, isRefining: Boolean) {
-    Surface(
-        color = controlDark,
-        contentColor = Color.White,
-        shape = pillShape,
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.5f)),
-    ) {
+private fun StagePill(
+    label: String,
+    accent: Color,
+    progress: Float?,
+    isRefining: Boolean,
+    onClick: (() -> Unit)? = null,
+) {
+    val content: @Composable () -> Unit = {
         Column(
             Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -362,6 +381,24 @@ private fun StagePill(label: String, accent: Color, progress: Float?, isRefining
                 }
             }
         }
+    }
+    if (onClick != null) {
+        Surface(
+            onClick = onClick,
+            color = controlDark,
+            contentColor = Color.White,
+            shape = pillShape,
+            border = BorderStroke(1.dp, accent.copy(alpha = 0.5f)),
+            content = content,
+        )
+    } else {
+        Surface(
+            color = controlDark,
+            contentColor = Color.White,
+            shape = pillShape,
+            border = BorderStroke(1.dp, accent.copy(alpha = 0.5f)),
+            content = content,
+        )
     }
 }
 

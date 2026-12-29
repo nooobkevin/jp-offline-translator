@@ -73,25 +73,27 @@ class ImageBatchTest {
     }
 
     @Test
-    fun parsesUtf8StreamAndPublishesEveryValidRowAtBatchEnd() {
+    fun parsesUtf8StreamAndStreamsEachValidatedRowWhenNextRowArrives() {
         val entries = mutableListOf<Pair<Int, String>>()
         val reader = ImageBatchReader(listOf("領収書", "商品 10点")) { index, text -> entries += index to text }
-        "1. 收據\n2. 商品 10 件".encodeToByteArray().forEach { reader.accept(byteArrayOf(it)) }
+        "1. 收據\n".encodeToByteArray().forEach { reader.accept(byteArrayOf(it)) }
         assertTrue(entries.isEmpty())
+        "2. 商品 10 件\n".encodeToByteArray().forEach { reader.accept(byteArrayOf(it)) }
+        assertEquals(listOf(0 to "收據"), entries)
         assertEquals(emptyList<Int>(), reader.finish(false))
         assertEquals(listOf(0 to "收據", 1 to "商品 10 件"), entries)
     }
 
     @Test
-    fun waitsForBatchEndEvenAfterAnotherNumberedRowArrives() {
+    fun streamsPreviousRowOnlyAfterNextNumberedRowCompletes() {
         val entries = mutableListOf<Pair<Int, String>>()
         val reader = ImageBatchReader(listOf("領収書", "合計", "商品 10点")) { index, text -> entries += index to text }
         reader.accept("1. 收據\n".encodeToByteArray())
         assertTrue(entries.isEmpty())
         reader.accept("2. 合計\n".encodeToByteArray())
-        assertTrue(entries.isEmpty())
+        assertEquals(listOf(0 to "收據"), entries)
         reader.accept("3. 商品 10 件".encodeToByteArray())
-        assertTrue(entries.isEmpty())
+        assertEquals(listOf(0 to "收據"), entries)
         assertEquals(emptyList<Int>(), reader.finish(false))
         assertEquals(listOf(0 to "收據", 1 to "合計", 2 to "商品 10 件"), entries)
     }
@@ -226,7 +228,10 @@ class ImageBatchTest {
             sink(replies.next().encodeToByteArray())
             false
         }) { index, text -> entries += index to text }
-        assertEquals(listOf(2 to "Exit", 0 to "Ticket gate", 1 to "入口"), entries)
+        assertTrue(entries.none { it.first == 0 && it.second == "Ticket" })
+        val finalRows = linkedMapOf<Int, String>()
+        entries.forEach { (index, text) -> finalRows[index] = text }
+        assertEquals(mapOf(0 to "Ticket gate", 1 to "入口", 2 to "Exit"), finalRows)
         assertEquals(ImageBatchResult(1, 1, 2, false, 1), result)
     }
 

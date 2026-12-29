@@ -113,6 +113,8 @@ internal class ImageBatchReader(
 ) {
     private val pending = ByteArrayOutputStream()
     private val seen = BooleanArray(sources.size)
+    private val emitted = BooleanArray(sources.size)
+    private val duplicated = BooleanArray(sources.size)
     private val validated = linkedMapOf<Int, String>()
     private var previous: Int? = null
 
@@ -129,8 +131,13 @@ internal class ImageBatchReader(
         } else {
             readRow()
         }
-        validated.forEach(emit)
-        return sources.indices.filterNot(validated::containsKey)
+        for ((idx, text) in validated) {
+            if (!emitted[idx] && !duplicated[idx]) {
+                emitted[idx] = true
+                emit(idx, text)
+            }
+        }
+        return sources.indices.filter { it !in validated || duplicated[it] }
     }
 
     private fun readRow() {
@@ -145,16 +152,28 @@ internal class ImageBatchReader(
             return
         }
         if (index !in sources.indices) {
+            flushPrevious()
             previous = null
             return
         }
+        flushPrevious()
         previous = index
         if (!seen[index] && text.isNotBlank() && preservesNumbers(sources[index], text)) {
             validated[index] = text
         } else {
+            if (seen[index]) duplicated[index] = true
             validated.remove(index)
         }
         seen[index] = true
+    }
+
+    private fun flushPrevious() {
+        val prev = previous ?: return
+        if (prev in sources.indices && !emitted[prev] && !duplicated[prev]) {
+            val text = validated[prev] ?: return
+            emitted[prev] = true
+            emit(prev, text)
+        }
     }
 
     private fun invalidatePrevious() {

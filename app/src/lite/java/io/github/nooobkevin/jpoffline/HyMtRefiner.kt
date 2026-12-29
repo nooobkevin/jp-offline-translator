@@ -2,12 +2,15 @@ package io.github.nooobkevin.jpoffline
 
 import android.content.Context
 import android.net.Uri
+import android.provider.OpenableColumns
+import kotlinx.coroutines.CancellationException
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
+import java.text.Normalizer
 import java.util.Locale
 
 internal const val DefaultHyMtModelName = "Hy-MT3-1.8B-Q4_K_M.gguf"
@@ -15,6 +18,75 @@ internal const val DefaultHyMtModelName = "Hy-MT3-1.8B-Q4_K_M.gguf"
 internal data class HyMtPrompt(val prefix: String, val body: String, val cap: Int)
 
 internal data class HyMtBatchItem(val index: Int, val source: String)
+
+internal data class HyMtRefinePlan(
+    val paragraphs: List<String>,
+    val items: List<HyMtBatchItem>,
+    val paragraphToRequest: List<Int?>,
+    val protectedUrls: List<List<String>> = List(paragraphs.size) { emptyList() },
+) {
+    fun restore(
+        refinedByRequest: List<String?>,
+        draftParagraphs: List<String>,
+        draftHasTranslation: List<Boolean>,
+    ): Pair<List<String>, List<Boolean>> {
+        val output = ArrayList<String>(paragraphs.size)
+        val translatedFlags = ArrayList<Boolean>(paragraphs.size)
+        for (index in paragraphs.indices) {
+            val reqIndex = paragraphToRequest[index]
+            if (reqIndex != null) {
+                val refined = refinedByRequest.getOrNull(reqIndex)?.trim()?.takeIf(String::isNotEmpty)
+                if (refined != null) {
+                    output.add(refined)
+                    translatedFlags.add(true)
+                } else {
+                    val draft = draftParagraphs.getOrNull(index)
+                    if (!draft.isNullOrBlank()) {
+                        output.add(draft)
+                        translatedFlags.add(draftHasTranslation.getOrElse(index) { true })
+                    } else {
+                        output.add(paragraphs[index])
+                        translatedFlags.add(false)
+                    }
+                }
+            } else {
+                output.add(paragraphs[index])
+                translatedFlags.add(false)
+            }
+        }
+        return output to translatedFlags
+    }
+}
+
+private val urlTokenRegex = Regex("""(?i)(?:https?://|www\.)[A-Z0-9._~:/?#\[\]@!${'$'}&'()*+,;=%-]*[A-Z0-9_~/#@%+=-]""")
+
+internal fun buildHyMtRefinePlan(paragraphs: List<OcrParagraph>): HyMtRefinePlan {
+    val texts = paragraphs.map { it.source.text }
+    val urls = texts.map { text -> urlTokenRegex.findAll(text).map { it.value }.toList() }
+    val dedup = LinkedHashMap<String, Int>()
+    val items = mutableListOf<HyMtBatchItem>()
+    val mapping = ArrayList<Int?>(paragraphs.size)
+    for (paragraph in paragraphs) {
+        val raw = paragraph.source.text
+        val script = raw.rowScript()
+        if (script != RowScript.Japanese && script != RowScript.Mixed) {
+            mapping.add(null)
+            continue
+        }
+        val normalized = normalizeJapaneseOcr(paragraph.source.mtSubstring()).trim()
+        if (normalized.isEmpty() || normalized.none(Char::isJapaneseScript)) {
+            mapping.add(null)
+            continue
+        }
+        val reqIndex = dedup.getOrPut(normalized) {
+            val next = items.size
+            items.add(HyMtBatchItem(next, normalized))
+            next
+        }
+        mapping.add(reqIndex)
+    }
+    return HyMtRefinePlan(texts, items, mapping, urls)
+}
 
 internal object HyMtModelStore {
     private val ggufMagic = byteArrayOf('G'.code.toByte(), 'G'.code.toByte(), 'U'.code.toByte(), 'F'.code.toByte())
@@ -24,11 +96,9 @@ internal object HyMtModelStore {
         for (dir in dirs) {
             val preferred = File(dir, DefaultHyMtModelName)
             if (preferred.isFile && preferred.length() > 1_048_576L) return preferred
-        }
-        for (dir in dirs) {
-            val fallback = dir.listFiles()?.firstOrNull {
+            val fallback = dir.listFiles()?.filter {
                 it.isFile && it.name.endsWith(".gguf", ignoreCase = true) && it.length() > 1_048_576L
-            }
+            }?.maxByOrNull(File::lastModified)
             if (fallback != null) return fallback
         }
         return null
@@ -36,27 +106,74 @@ internal object HyMtModelStore {
 
     fun cacheDirectory(context: Context): File = File(context.cacheDir, "hymt-cache").apply { mkdirs() }
 
-    fun importFromUri(context: Context, uri: Uri): File {
+    private fun resolveImportName(context: Context, uri: Uri): Pair<String, Long> {
+        var displayName: String? = null
+        var size = -1L
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (nameIdx >= 0 && !cursor.isNull(nameIdx)) displayName = cursor.getString(nameIdx)
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
+                    }
+                }
+        }
+        val cleaned = displayName
+            ?.substringAfterLast('/')
+            ?.substringAfterLast('\\')
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && it.endsWith(".gguf", ignoreCase = true) && !it.contains("..") }
+            ?: DefaultHyMtModelName
+        return cleaned to size
+    }
+
+    fun importFromUri(
+        context: Context,
+        uri: Uri,
+        onProgress: (copiedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+        isCancelled: () -> Boolean = { false },
+    ): File {
         val resolver = context.contentResolver
         val header = ByteArray(4)
         val read = resolver.openInputStream(uri)?.use { it.read(header) } ?: -1
         require(read == 4 && header.contentEquals(ggufMagic)) { "Selected file is not a valid GGUF model." }
-        val target = File(context.filesDir, DefaultHyMtModelName)
-        val temp = File(context.filesDir, "$DefaultHyMtModelName.tmp")
+        val (targetName, totalBytes) = resolveImportName(context, uri)
+        val target = File(context.filesDir, targetName)
+        val temp = File(context.filesDir, "$targetName.tmp")
         try {
+            var copied = 0L
+            var lastReported = 0L
             resolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(temp).use { output ->
                     val buffer = ByteArray(256 * 1024)
                     while (true) {
+                        if (isCancelled()) throw CancellationException("匯入已取消")
                         val n = input.read(buffer)
                         if (n < 0) break
                         output.write(buffer, 0, n)
+                        copied += n
+                        if (copied - lastReported >= 4L * 1024 * 1024 || (totalBytes > 0 && copied >= totalBytes)) {
+                            lastReported = copied
+                            onProgress(copied, totalBytes)
+                        }
                     }
                     output.fd.sync()
                 }
             } ?: error("Could not open selected file.")
+            if (isCancelled()) throw CancellationException("匯入已取消")
             if (target.exists() && !target.delete()) error("Could not replace existing model file.")
             if (!temp.renameTo(target)) error("Could not save imported model file.")
+            context.filesDir.listFiles()?.forEach { file ->
+                if (file.isFile && file.name.endsWith(".gguf", ignoreCase = true) && file.canonicalPath != target.canonicalPath) {
+                    file.delete()
+                }
+            }
+            cacheDirectory(context).listFiles()?.forEach { file ->
+                if (file.isFile) file.delete()
+            }
+            onProgress(copied, if (totalBytes > 0) totalBytes else copied)
             return target
         } catch (error: Exception) {
             temp.delete()
@@ -72,14 +189,19 @@ internal object HyMtModelStore {
 }
 
 internal fun buildRefineBatchPrompt(sources: List<String>, target: LiteTarget): HyMtPrompt {
-    val chinese = target == LiteTarget.Chinese
+    val chineseName = when (target) {
+        LiteTarget.Chinese -> "简体中文"
+        LiteTarget.TraditionalChinese -> "繁体中文"
+        LiteTarget.English -> null
+    }
+    val chinese = chineseName != null
     val prefix = if (chinese) {
         "【背景信息】\n相邻编号行来自同一张图片。\n保留所有行号，逐行翻译，不要合并或添加行。 未知的品牌名请保留原文。\n"
     } else {
         "[Background Information]\nAdjacent numbered lines come from the same image.\nKeep all line numbers. Translate each line without adding or merging lines. Keep unknown brand names as written.\n"
     }
     val task = if (chinese) {
-        "请结合背景信息将以下文本翻译为简体中文。"
+        "请结合背景信息将以下文本翻译为$chineseName。"
     } else {
         "Please translate the following text into English, taking the provided background information into consideration."
     }
@@ -90,16 +212,79 @@ internal fun buildRefineBatchPrompt(sources: List<String>, target: LiteTarget): 
     return HyMtPrompt(prefix, body, cap)
 }
 
+internal fun buildSingleRefinePrompt(source: String, target: LiteTarget): HyMtPrompt {
+    val cleaned = source.replace('\n', ' ').trim()
+    return buildPlainTextRefinePrompt(cleaned, target)
+}
+
 internal fun buildPlainTextRefinePrompt(text: String, target: LiteTarget): HyMtPrompt {
-    val chinese = target == LiteTarget.Chinese
+    val chineseName = when (target) {
+        LiteTarget.Chinese -> "简体中文"
+        LiteTarget.TraditionalChinese -> "繁体中文"
+        LiteTarget.English -> null
+    }
+    val chinese = chineseName != null
     val prefix = if (chinese) {
-        "将以下文本翻译为简体中文，注意只需要输出翻译后的结果，不要额外解释："
+        "将以下文本翻译为$chineseName，注意只需要输出翻译后的结果，不要额外解释："
     } else {
-        "Translate the following segment into English, without additional explanation."
+        "Translate the following text into English. Note that you should only output the translated result without any additional explanation:"
     }
     val body = "\n\n${text.trim()}"
     val cap = estimateRefineCap(text, chinese).coerceIn(64, 1024)
     return HyMtPrompt(prefix, body, cap)
+}
+
+internal fun textHasCjk(text: String): Boolean = text.any { ch ->
+    ch in '\u3400'..'\u4dbf' || ch in '\u4e00'..'\u9fff' || ch in '\uf900'..'\ufaff'
+}
+
+internal fun buildReverseJapanesePrompt(text: String, polite: Boolean = true): HyMtPrompt {
+    val trimmed = text.trim()
+    val cjk = textHasCjk(trimmed)
+    val prefix = when {
+        cjk && polite -> "请将以下文本翻译为日语。\n注意翻译的风格要严格符合【礼貌】"
+        cjk -> "将以下文本翻译为日语，注意只需要输出翻译后的结果，不要额外解释："
+        polite -> "Please translate the following text into Japanese. Note that the translation style must strictly conform to [polite]:"
+        else -> "Translate the following text into Japanese. Note that you should only output the translated result without any additional explanation:"
+    }
+    val body = "\n\n$trimmed"
+    val cap = (trimmed.length * 3 + 48).coerceIn(64, 1024)
+    return HyMtPrompt(prefix, body, cap)
+}
+
+private val sentenceBoundaryCodes = "。！？.!?；;".map(Char::code).toSet()
+private val blankLineRegex = Regex("""(?:\r?\n[ \t]*){2,}""")
+
+internal fun splitPlainTextChunks(text: String, byteLimit: Int = 700): List<String> {
+    require(byteLimit >= 4)
+    return buildList {
+        blankLineRegex.split(text).forEach { paragraph ->
+            val trimmedParagraph = paragraph.trim()
+            if (trimmedParagraph.isEmpty()) return@forEach
+            var start = 0
+            while (start < trimmedParagraph.length) {
+                var end = start
+                var boundary = start
+                var bytes = 0
+                while (end < trimmedParagraph.length) {
+                    val codePoint = trimmedParagraph.codePointAt(end)
+                    val width = when {
+                        codePoint <= 0x7f -> 1
+                        codePoint <= 0x7ff -> 2
+                        codePoint <= 0xffff -> 3
+                        else -> 4
+                    }
+                    if (bytes + width > byteLimit) break
+                    bytes += width
+                    end += Character.charCount(codePoint)
+                    if (Character.isWhitespace(codePoint) || codePoint in sentenceBoundaryCodes) boundary = end
+                }
+                if (end < trimmedParagraph.length && boundary > start) end = boundary
+                trimmedParagraph.substring(start, end).trim().takeIf(String::isNotEmpty)?.let(::add)
+                start = end
+            }
+        }
+    }
 }
 
 internal fun estimateRefineCap(source: String, chinese: Boolean): Int {
@@ -127,12 +312,14 @@ internal fun chunkRefineItems(items: List<HyMtBatchItem>, maxChars: Int = 420, m
 }
 
 private val numberedRowRegex = Regex("""^\s*(\d+)\s*[.。、:：)\]]\s*(.*)$""")
-private val digitTokenRegex = Regex("""\d+""")
+private val digitTokenRegex = Regex("""\d+(?:,\d{3})*""")
 
 internal fun digitsCompatible(source: String, translated: String): Boolean {
-    val sourceDigits = digitTokenRegex.findAll(source).map { it.value }.toList()
+    val normSource = Normalizer.normalize(source, Normalizer.Form.NFKC)
+    val normTranslated = Normalizer.normalize(translated, Normalizer.Form.NFKC)
+    val sourceDigits = digitTokenRegex.findAll(normSource).map { it.value.replace(",", "") }.toList()
     if (sourceDigits.isEmpty()) return true
-    val translatedDigits = digitTokenRegex.findAll(translated).map { it.value }.toSet()
+    val translatedDigits = digitTokenRegex.findAll(normTranslated).map { it.value.replace(",", "") }.toSet()
     return sourceDigits.all { it in translatedDigits }
 }
 

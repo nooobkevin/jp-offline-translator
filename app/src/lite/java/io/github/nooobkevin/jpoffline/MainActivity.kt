@@ -32,8 +32,11 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -96,6 +99,7 @@ internal fun LiteTheme(content: @Composable () -> Unit) {
 
 private enum class Panel { Packs, HyMt, Tools, Target, Text, TranslationHelp }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
     val state by model.state.collectAsStateWithLifecycle()
@@ -108,14 +112,22 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
     var panel by rememberSaveable { mutableStateOf<Panel?>(null) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { cameraGranted = it }
     val photo = state.photo
+    var selectedParagraph by rememberSaveable(photo?.id) { mutableStateOf<Int?>(null) }
+    var showTranscript by rememberSaveable(photo?.id) { mutableStateOf(false) }
     var showTranslation by rememberPhotoTranslation(photo?.id)
     val live = photo == null
     val clipboard = context.getSystemService(ClipboardManager::class.java)
     val fullText = photo?.translated?.joinToString("\n").orEmpty()
     val back = {
-        if (!live || state.busy) model.closePhoto() else finish()
+        when {
+            panel != null -> panel = null
+            selectedParagraph != null -> selectedParagraph = null
+            showTranscript -> showTranscript = false
+            !live || state.busy -> model.closePhoto()
+            else -> finish()
+        }
     }
-    BackHandler(enabled = !live || state.busy, onBack = back)
+    BackHandler(enabled = panel != null || selectedParagraph != null || showTranscript || !live || state.busy, onBack = back)
     LaunchedEffect(opened) {
         delay((1_500 - (SystemClock.elapsedRealtime() - opened)).coerceAtLeast(0))
         model.startWarmup(opened, previewReady = false)
@@ -185,6 +197,9 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
             onRefine = model::refineCurrentPhoto,
             onCancelRefine = model::cancelRefinement,
             onToggleDraft = model::toggleDraftView,
+            onStageClick = if (photo != null && photo.paragraphs.isNotEmpty() && fullText.isNotBlank()) {
+                { showTranscript = true }
+            } else null,
         ) { modifier ->
             Box(modifier) {
                 preview(Modifier.matchParentSize())
@@ -198,10 +213,20 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
         photo != null -> {
             val view = LocalView.current
             controls(null) { modifier ->
-                FrozenPhoto(photo, modifier, showTranslation, onPhotoDrawn = {
-                    val time = SystemClock.elapsedRealtime()
-                    view.post { model.photoDrawn(photo.image.bitmap, time) }
-                }) {
+                FrozenPhoto(
+                    photo,
+                    modifier,
+                    showTranslation,
+                    onPhotoDrawn = {
+                        val time = SystemClock.elapsedRealtime()
+                        view.post { model.photoDrawn(photo.image.bitmap, time) }
+                    },
+                    selectedRow = selectedParagraph?.let { pIdx -> photo.paragraphs.getOrNull(pIdx)?.rows?.firstOrNull() },
+                    onTapRow = { rowIdx ->
+                        val pIdx = photo.paragraphs.indexOfFirst { rowIdx in it.rows }
+                        if (pIdx >= 0) selectedParagraph = pIdx
+                    },
+                ) {
                     val time = SystemClock.elapsedRealtime()
                     view.post { model.overlayDrawn(photo.token, time) }
                 }
@@ -225,7 +250,13 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
         Panel.Target -> ToolsDialog("Translate to", { panel = null }) {
             LiteTarget.entries.forEach { option ->
                 TextButton(enabled = !state.busy, onClick = { model.target(option); panel = null }) {
-                    Text(if (option == LiteTarget.Chinese) "Chinese (Simplified)" else option.label)
+                    Text(
+                        when (option) {
+                            LiteTarget.Chinese -> "Chinese (Simplified)"
+                            LiteTarget.TraditionalChinese -> "繁體中文（Hy-MT3 精翻）"
+                            LiteTarget.English -> option.label
+                        },
+                    )
                 }
             }
         }
@@ -244,12 +275,22 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
                 if (state.hasHyMtModel) "目前模型：${state.hyMtModelLabel}"
                 else "尚未偵測到 GGUF 模型。匯入 Hy-MT3 1.8B（如 $DefaultHyMtModelName）後，即可在拍照後自動進行兩段式本地精翻。",
             )
+            if (state.hyMtBackendLabel.isNotBlank()) {
+                Text("目前推論後端：${state.hyMtBackendLabel}", style = MaterialTheme.typography.bodySmall)
+            }
+            if (state.importingModel) {
+                val progress = state.importProgress
+                if (progress != null && progress > 0f) {
+                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = { modelPicker.launch(arrayOf("*/*")) },
-                    enabled = !state.importingModel,
-                ) {
-                    Text(if (state.importingModel) "匯入中…" else "匯入 GGUF")
+                if (state.importingModel) {
+                    OutlinedButton(onClick = model::cancelImport) { Text("取消匯入") }
+                } else {
+                    Button(onClick = { modelPicker.launch(arrayOf("*/*")) }) { Text("匯入 GGUF") }
                 }
                 OutlinedButton(onClick = model::refreshHyMtModel, enabled = !state.importingModel) {
                     Text("重新掃描")
@@ -288,28 +329,69 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
             BenchmarkPanel(state, model)
         }
         Panel.Text -> ToolsDialog("Translate Japanese text", { panel = null }) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val toTarget = state.textDirection == TextDirection.ToTarget
+                if (toTarget) {
+                    Button(onClick = { model.setTextDirection(TextDirection.ToTarget) }) {
+                        Text("日文 → ${state.target.cameraLabel}")
+                    }
+                    OutlinedButton(onClick = { model.setTextDirection(TextDirection.ToJapanesePolite) }) {
+                        Text("中/英 → 日文（禮貌）")
+                    }
+                } else {
+                    OutlinedButton(onClick = { model.setTextDirection(TextDirection.ToTarget) }) {
+                        Text("日文 → ${state.target.cameraLabel}")
+                    }
+                    Button(onClick = { model.setTextDirection(TextDirection.ToJapanesePolite) }) {
+                        Text("中/英 → 日文（禮貌）")
+                    }
+                }
+            }
             OutlinedTextField(
                 state.text,
                 model::text,
                 Modifier.fillMaxWidth(),
-                enabled = !state.busy,
-                label = { Text("日本語") },
+                label = {
+                    Text(if (state.textDirection == TextDirection.ToTarget) "日本語" else "中文 / English")
+                },
             )
-            Button(
-                onClick = model::translateText,
-                enabled = !state.busy && (state.ready || state.hasHyMtModel) && state.text.isNotBlank(),
-            ) {
-                Text(
-                    if (state.textRefining) "Hy-MT3 精翻中…"
-                    else "Translate to ${state.target.cameraLabel}",
-                )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = model::translateText,
+                    enabled = !state.textRefining && (state.ready || state.hasHyMtModel) && state.text.isNotBlank(),
+                ) {
+                    Text(
+                        when {
+                            state.textRefining -> "Hy-MT3 翻譯中…"
+                            state.textDirection == TextDirection.ToTarget -> "Translate to ${state.target.cameraLabel}"
+                            else -> "翻成禮貌日文"
+                        },
+                    )
+                }
+                if (state.textRefining) {
+                    OutlinedButton(onClick = model::cancelTextTranslation) { Text("停止") }
+                } else if (state.text.isNotEmpty()) {
+                    TextButton(onClick = { model.text("") }) { Text("清除") }
+                }
+            }
+            if (state.textError.isNotBlank()) {
+                Text(state.textError, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
             if (state.output.isNotBlank()) {
                 SelectionContainer { Text(state.output) }
-                if (state.textFromHyMt) {
-                    Text("Hy-MT3 1.8B 本地精翻", style = MaterialTheme.typography.labelSmall)
-                } else {
-                    GoogleAttribution()
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (state.textFromHyMt) {
+                        Text("Hy-MT3 1.8B 本地精翻", style = MaterialTheme.typography.labelSmall)
+                    } else {
+                        GoogleAttribution()
+                    }
+                    TextButton(onClick = { clipboard.setPrimaryClip(ClipData.newPlainText("Translation", state.output)) }) {
+                        Text("複製")
+                    }
                 }
             }
         }
@@ -317,6 +399,96 @@ private fun LiteApp(model: LiteModel, opened: Long, finish: () -> Unit) {
             TranslationHelp()
         }
         null -> Unit
+    }
+    if (photo != null && selectedParagraph != null) {
+        val pIdx = checkNotNull(selectedParagraph)
+        val paragraph = photo.paragraphs.getOrNull(pIdx)
+        if (paragraph != null) {
+            val currentText = photo.translated.getOrNull(pIdx).orEmpty()
+            val draftText = photo.draftTranslated.getOrNull(pIdx).orEmpty()
+            val isRefined = photo.isShowingRefined
+            ModalBottomSheet(onDismissRequest = { selectedParagraph = null }) {
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        if (isRefined) "段落譯文 · Hy-MT3 精翻" else "段落譯文 · ML Kit 初稿",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    SelectionContainer {
+                        Column(
+                            Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text("原文", style = MaterialTheme.typography.labelMedium)
+                            Text(paragraph.line.text)
+                            if (currentText.isNotBlank()) {
+                                Text("譯文", style = MaterialTheme.typography.labelMedium)
+                                Text(currentText)
+                            }
+                            if (isRefined && draftText.isNotBlank() && draftText != currentText) {
+                                Text("ML Kit 初稿：$draftText", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (currentText.isNotBlank()) {
+                            TextButton(onClick = {
+                                clipboard.setPrimaryClip(ClipData.newPlainText("Translation", currentText))
+                                selectedParagraph = null
+                            }) { Text("複製譯文") }
+                        }
+                        TextButton(onClick = {
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Original", paragraph.line.text))
+                            selectedParagraph = null
+                        }) { Text("複製原文") }
+                        TextButton(onClick = {
+                            selectedParagraph = null
+                            showTranscript = true
+                        }) { Text("全文對照") }
+                        TextButton(onClick = { selectedParagraph = null }) { Text("關閉") }
+                    }
+                }
+            }
+        }
+    }
+    if (photo != null && showTranscript) {
+        ModalBottomSheet(onDismissRequest = { showTranscript = false }) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("全文對照", style = MaterialTheme.typography.titleMedium)
+                    Row {
+                        TextButton(onClick = {
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Translation", fullText))
+                        }) { Text("複製全部") }
+                        TextButton(onClick = { showTranscript = false }) { Text("關閉") }
+                    }
+                }
+                Column(
+                    Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    photo.paragraphs.forEachIndexed { index, paragraph ->
+                        val text = photo.translated.getOrNull(index).orEmpty()
+                        SelectionContainer {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(paragraph.line.text, style = MaterialTheme.typography.bodySmall)
+                                if (text.isNotBlank()) Text(text, style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                        if (index < photo.paragraphs.lastIndex) HorizontalDivider()
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -341,15 +513,21 @@ internal fun FrozenPhoto(
     modifier: Modifier,
     showTranslation: Boolean = true,
     onPhotoDrawn: () -> Unit = {},
+    selectedRow: Int? = null,
+    onTapRow: (Int) -> Unit = {},
     onOverlayDrawn: () -> Unit = {},
 ) {
     key(photo.id) {
         val prepared = photo.prepared
         val layout = remember(prepared) { { minimum: Float -> prepared?.layout(minimum).orEmpty() } }
+        val labels = remember(prepared) { prepared?.overlays?.map(FrozenOverlay::label).orEmpty() }
+        val selection = remember(labels, selectedRow) {
+            selectedRow?.let { target -> labels.firstOrNull { it.box.index == target }?.box }
+        }
         OverlayPreview(
-            photo.image.bitmap, emptyList(), showTranslation && prepared?.overlays?.isNotEmpty() == true,
-            null, {}, modifier, photo.token, layout, onPhotoDrawn, onOverlayDrawn,
-        ) {}
+            photo.image.bitmap, labels, showTranslation && prepared?.overlays?.isNotEmpty() == true,
+            selection, {}, modifier, photo.token, layout, onPhotoDrawn, onOverlayDrawn, onTapRow,
+        )
     }
 }
 
@@ -391,7 +569,12 @@ private fun BenchmarkPanel(state: LiteState, model: LiteModel) {
     }
 }
 
-internal val LiteTarget.cameraLabel get() = if (this == LiteTarget.Chinese) "Chinese" else label
+internal val LiteTarget.cameraLabel
+    get() = when (this) {
+        LiteTarget.Chinese -> "Chinese"
+        LiteTarget.TraditionalChinese -> "繁體中文"
+        LiteTarget.English -> label
+    }
 
 @Composable
 internal fun GoogleAttribution() {

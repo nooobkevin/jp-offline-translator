@@ -102,4 +102,93 @@ class HyMtRefinerTest {
         val chunks = chunkRefineItems(items, maxChars = 420, maxItems = 4)
         assertEquals(listOf(4, 4, 2), chunks.map { it.size })
     }
+
+    @Test fun wholeParagraphRefinePlanKeepsMixedJapaneseLatinIntact() {
+        val paragraphs = listOf(
+            "無料Wi-Fiをご利用ください",
+            "PayPay使えます",
+            "JR東京駅まで徒歩5分",
+            "本日のAランチ ￥1,280",
+        ).mapIndexed { index, text ->
+            OcrParagraph(
+                OcrLine(text, 0, index * 20, index * 20 + 16, ImageRect(0f, (index * 20).toFloat(), 160f, (index * 20 + 16).toFloat()).quad()),
+                listOf(index),
+                vertical = false,
+            )
+        }
+        val plan = buildHyMtRefinePlan(paragraphs)
+        assertEquals(
+            listOf("無料Wi-Fiをご利用ください", "PayPay使えます", "JR東京駅まで徒歩5分", "本日のAランチ ¥1,280"),
+            plan.items.map(HyMtBatchItem::source),
+        )
+        assertEquals(listOf(0, 1, 2, 3), plan.paragraphToRequest)
+    }
+
+    @Test fun pureLatinAndNumericParagraphsStayUntouchedInHyMtPlan() {
+        val paragraphs = listOf("Weekend tour", "￥1,280", "11:00-21:00", "入口はこちら").mapIndexed { index, text ->
+            OcrParagraph(
+                OcrLine(text, 0, index * 20, index * 20 + 16, ImageRect(0f, (index * 20).toFloat(), 160f, (index * 20 + 16).toFloat()).quad()),
+                listOf(index),
+                vertical = false,
+            )
+        }
+        val plan = buildHyMtRefinePlan(paragraphs)
+        assertEquals(listOf("入口はこちら"), plan.items.map(HyMtBatchItem::source))
+        assertEquals(listOf(null, null, null, 0), plan.paragraphToRequest)
+    }
+
+    @Test fun digitsCompatibleHandlesCommasAndFullWidthDigits() {
+        assertTrue(digitsCompatible("入館料：￥1,280", "入场费：￥1280"))
+        assertTrue(digitsCompatible("１０時３０分", "10点30分"))
+        assertTrue(digitsCompatible("合計 12,345円", "合计 12345日元"))
+        assertFalse(digitsCompatible("入館料：￥1,280", "入场费：￥1,980"))
+    }
+
+    @Test fun traditionalChineseAndReversePoliteJapanesePromptsMatchOfficialTemplates() {
+        val tcBatch = buildRefineBatchPrompt(listOf("星見図書館"), LiteTarget.TraditionalChinese)
+        assertTrue(tcBatch.body.contains("请结合背景信息将以下文本翻译为繁体中文。"))
+        val tcPlain = buildPlainTextRefinePrompt("星見図書館", LiteTarget.TraditionalChinese)
+        assertEquals("将以下文本翻译为繁体中文，注意只需要输出翻译后的结果，不要额外解释：", tcPlain.prefix)
+        val enPlain = buildPlainTextRefinePrompt("星見図書館", LiteTarget.English)
+        assertEquals("Translate the following text into English. Note that you should only output the translated result without any additional explanation:", enPlain.prefix)
+        val cjkPolite = buildReverseJapanesePrompt("請問這道菜有含花生嗎？", polite = true)
+        assertEquals("请将以下文本翻译为日语。\n注意翻译的风格要严格符合【礼貌】", cjkPolite.prefix)
+        val enPolite = buildReverseJapanesePrompt("Where is the station?", polite = true)
+        assertEquals("Please translate the following text into Japanese. Note that the translation style must strictly conform to [polite]:", enPolite.prefix)
+    }
+
+    @Test fun splitPlainTextChunksRespectsParagraphsAndByteLimit() {
+        val text = "これは最初の文です。これは二番目の文です。\n\n次の段落です。もう少し長い説明が続きます。"
+        val chunks = splitPlainTextChunks(text, byteLimit = 45)
+        assertTrue(chunks.size >= 3)
+        assertTrue(chunks.all { it.encodeToByteArray().size <= 45 })
+    }
+
+    @Test fun pureHyMtRestoreMarksUnrefinedRowsUntranslatedToKeepPhotoClear() {
+        val paragraphs = listOf("入口はこちら", "お帰りは右へ").mapIndexed { index, text ->
+            OcrParagraph(
+                OcrLine(text, 0, index * 20, index * 20 + 16, ImageRect(0f, (index * 20).toFloat(), 160f, (index * 20 + 16).toFloat()).quad()),
+                listOf(index),
+                vertical = false,
+            )
+        }
+        val plan = buildHyMtRefinePlan(paragraphs)
+        val (texts, hasTranslation) = plan.restore(listOf("請從這裡進入", null), emptyList(), emptyList())
+        assertEquals(listOf("請從這裡進入", "お帰りは右へ"), texts)
+        assertEquals(listOf(true, false), hasTranslation)
+    }
+
+    @Test fun cancelStageAtZeroRestoresDraftInsteadOfFailure() {
+        assertEquals(RefineStage.Draft, cancelledRefineStage(0, 4, hasDraft = true))
+        assertEquals(RefineStage.Idle, cancelledRefineStage(0, 4, hasDraft = false))
+        assertEquals(RefineStage.Partial(2, 4), cancelledRefineStage(2, 4, hasDraft = true))
+    }
+
+    @Test fun liteInferenceTrimDefersUnloadUntilActiveOperationEnds() {
+        val trim = LiteInferenceTrim()
+        trim.begin()
+        assertFalse(trim.request())
+        assertTrue(trim.end())
+        assertTrue(trim.request())
+    }
 }

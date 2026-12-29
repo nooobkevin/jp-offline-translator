@@ -1,7 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
-    <application android:label="JP Offline Lite" android:networkSecurityConfig="@xml/lite_pack_network">
+    <application android:name=".LiteApplication" android:label="JP Offline Lite" android:networkSecurityConfig="@xml/lite_pack_network">
         <service android:name="com.google.android.datatransport.runtime.backends.TransportBackendDiscovery">
             <meta-data android:name="backend:com.google.android.datatransport.cct.CctBackendFactory"
                 tools:node="remove" />

@@ -9,7 +9,11 @@ internal enum class LanguagePack(val code: String, val label: String) {
 internal enum class LiteTarget(val id: Int, val code: String, val label: String, val packs: Set<LanguagePack>) {
     Chinese(1, "zh", "簡體中文", setOf(LanguagePack.Japanese, LanguagePack.Chinese)),
     English(2, "en", "English", setOf(LanguagePack.Japanese)),
+    TraditionalChinese(3, "zh", "繁體中文", setOf(LanguagePack.Japanese, LanguagePack.Chinese)),
 }
+
+internal val LiteTarget.isChinese: Boolean
+    get() = this == LiteTarget.Chinese || this == LiteTarget.TraditionalChinese
 
 internal enum class PackStage(val label: String) {
     Checking("檢查中"), Missing("未下載"), Downloading("下載中"), Ready("已就緒"), Failed("失敗"),
@@ -41,6 +45,7 @@ internal interface LiteBackend {
     suspend fun downloaded(): Set<LanguagePack>
     suspend fun download(pack: LanguagePack)
     suspend fun translate(target: LiteTarget, lines: List<String>): List<String>
+    suspend fun translateToJapanese(sourceCode: String, lines: List<String>): List<String> = lines
 }
 
 internal data class LiteInput(val target: LiteTarget, val lines: List<String>)
@@ -74,6 +79,15 @@ internal class MlKitEngine(private val backend: LiteBackend) : LiteEngine {
         val start = System.nanoTime()
         val translated = if (plan.requests.isEmpty()) emptyList() else backend.translate(target, plan.requests)
         return LiteResult(plan.restore(translated), (System.nanoTime() - start) / 1_000_000, translated)
+    }
+
+    suspend fun translateToJapanese(sourceCode: String, lines: List<String>): LiteResult {
+        val start = System.nanoTime()
+        val unique = lines.filter(String::isNotBlank).distinct()
+        val translated = if (unique.isEmpty()) emptyList() else backend.translateToJapanese(sourceCode, unique)
+        check(translated.size == unique.size)
+        val outputs = unique.zip(translated).toMap()
+        return LiteResult(lines.map { outputs[it] ?: it }, (System.nanoTime() - start) / 1_000_000)
     }
 }
 
